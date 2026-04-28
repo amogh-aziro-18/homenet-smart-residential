@@ -14,6 +14,22 @@ CONFIG = {
     "pressure_low": 30,
 }
 
+# -------- REAL-TIME STATE (MQTT) --------
+latest_state = {
+    "pump": None,
+    "tank": None,
+    "consumption": None
+}
+
+def update_pump(data):
+    latest_state["pump"] = data
+
+def update_tank(data):
+    latest_state["tank"] = data
+
+def update_consumption(data):
+    latest_state["consumption"] = data
+
 
 class AssetService:
     def __init__(
@@ -29,6 +45,7 @@ class AssetService:
         # Same behavior for worst-case mode: stable per window, rotating across windows.
         self._worst_sequence_index: Dict[str, int] = {}
         self._worst_sequence_bucket: Dict[str, int] = {}
+    
 
     def load_tanks(self) -> pd.DataFrame:
         if not os.path.exists(self.tanks_csv_path):
@@ -142,7 +159,7 @@ class AssetService:
         self,
         *,
         sub: pd.DataFrame,
-        bucket_seconds: int = 10,
+        bucket_seconds: int = 3,
     ) -> Dict[str, Any]:
         """
         Pick one row from an already-ranked dataframe by rotating every time bucket.
@@ -201,25 +218,34 @@ class AssetService:
             return {"status": "not_found", "building_id": building_id}
 
         if mode == "latest":
-            # Moving-but-consistent latest mode:
-            # - within the same 20s bucket, all tabs see same row
-            # - across buckets, we advance through real CSV history
-            sub = sub.sort_values("timestamp", ascending=False).reset_index(drop=True)
-            building_key = f"{building_id}_latest"
-            bucket = int(time.time() // 20)
-            prev_bucket = self._latest_sequence_bucket.get(building_key)
+            if latest_state["tank"] is not None:
+                tank = latest_state["tank"]
 
-            idx = self._latest_sequence_index.get(building_key, 0)
-            if prev_bucket is None:
-                # Start from most recent sample.
-                idx = 0
-            elif bucket != prev_bucket:
-                idx = (idx + 1) % len(sub)
+                level = float(tank.get("level_percentage", 0))
 
-            self._latest_sequence_index[building_key] = idx
-            self._latest_sequence_bucket[building_key] = bucket
-            chosen = sub.iloc[idx].to_dict()
-            return self._format_tank_status(building_id, chosen)
+                # 🔥 AUTO WORST CASE
+                if level <= 30:
+                    level_state = "critical"
+                elif level <= 50:
+                    level_state = "warning"
+                else:
+                    level_state = "normal"
+
+                return {
+                    "status": "ok",
+                    "building_id": building_id,
+                    "tank_id": tank.get("tank_id"),
+                    "timestamp": str(tank.get("timestamp")),
+                    "capacity_liters": tank.get("capacity_liters"),
+                    "current_level_liters": tank.get("current_level_liters"),
+                    "level_percentage": level,
+                    "level_state": level_state,
+                }
+
+            # ❌ REMOVE CSV FALLBACK (for now)
+            return {"status": "no_data"}
+
+        # fallback to CSV
 
         if mode == "worst":
             sub_worst = sub[sub["level_percentage"] < 30]
@@ -273,11 +299,12 @@ class AssetService:
             return {"status": "not_found", "building_id": building_id, "asset": "pump"}
 
         if mode == "latest":
-            sub = sub.sort_values("timestamp", ascending=False)
-            chosen = sub.iloc[0].to_dict()
-            return self._format_pump_status(building_id, chosen)
+            if latest_state["pump"] is not None:
+                pump = latest_state["pump"].copy()
+                return self._format_pump_status(building_id, pump)
+            return {"status": "no_data"}
 
-        if mode == "worst":
+        elif mode == "worst":
             sub = sub.copy()
             sub["risk_proxy"] = sub.apply(lambda r: self._pump_risk_proxy(r.to_dict()), axis=1)
             ranked_all = sub.sort_values(["risk_proxy", "timestamp"], ascending=[False, False]).reset_index(drop=True)
@@ -291,7 +318,7 @@ class AssetService:
             chosen = self._pick_rotating_row(sub=pool)
             return self._format_pump_status(building_id, chosen)
 
-        if mode == "at_time":
+        elif mode == "at_time":
             if not at_time:
                 return {
                     "status": "error",

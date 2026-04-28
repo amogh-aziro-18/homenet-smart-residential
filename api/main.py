@@ -1,22 +1,21 @@
 ﻿from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+import threading
 
 from api.routes import tasks, assets, reports
 from services.task_service import TaskService
-
 from db.session import init_db
 from services.notification_service import NotificationService
 from api.routes import alerts
 from api.routes import water_state
 
+from ingestion.mqtt_consumer import start_consumer
 
 app = FastAPI(title="HOMENET Water POC")
 
-# ✅ Create SINGLE global TaskService
 app.state.notification_service = NotificationService()
 
 app.include_router(alerts.router, tags=["alerts"])
-
 
 app.add_middleware(
     CORSMiddleware,
@@ -34,6 +33,8 @@ def health():
 def startup():
     init_db()
 
+    thread = threading.Thread(target=start_consumer, daemon=True)
+    thread.start()
 
 app.include_router(tasks.router, tags=["tasks"])
 app.include_router(assets.router, tags=["assets"])

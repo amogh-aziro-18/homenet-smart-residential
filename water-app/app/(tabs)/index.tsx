@@ -321,6 +321,17 @@ export default function Dashboard() {
       const at = new Date(a?.created_at || 0).getTime();
       return bt - at;
     })[0] || null;
+  const toPharmaCopy = (text: string) =>
+    text
+      .replace(/Water level/gi, "Capacity level")
+      .replace(/water level/gi, "capacity level")
+      .replace(/tanker refill/gi, "material refill")
+      .replace(/refill/gi, "resupply")
+      .replace(/outage/gi, "supply disruption");
+  const analysisCopy = toPharmaCopy(String(aiSummary || supervisorAnalysis || ""));
+  const actionCopy = String(aiAction || "")
+    .replace(/emergency_refill/gi, "emergency_resupply")
+    .replace(/schedule_refill/gi, "schedule_resupply");
 
   return (
     <LinearGradient
@@ -330,7 +341,7 @@ export default function Dashboard() {
       <ScrollView contentContainerStyle={styles.container}>
         {/* HEADER */}
         <View style={styles.header}>
-          <Text style={styles.mainTitle}>HOMENET - Water Management System </Text>
+          <Text style={styles.mainTitle}>PHARMANET - Operations Monitoring System </Text>
 
           <TouchableOpacity
             onPress={() => router.push("/(tabs)/notifications")}
@@ -360,20 +371,20 @@ export default function Dashboard() {
                 if (level < 30) {
                   if (level < 20) {
                     await sendCriticalWaterAlert(tankId, level);
-                    setPopupTitle("🚨 Tank Critical Level");
+                    setPopupTitle("🚨 Storage Critical Level");
                     setPopupBody(
                       "Predictive system detected critical tank risk. Please turn ON the motor immediately and arrange refill support."
                     );
                   } else {
                     await sendLowWaterAlert(tankId, level);
-                    setPopupTitle("⚠️ Tank Low Level");
+                    setPopupTitle("⚠️ Storage Low Level");
                     setPopupBody(
                       "Predictive system detected low tank level. Please turn ON the motor and schedule refill soon."
                     );
                   }
                 } else {
                   await sendLowWaterAlert(tankId, level);
-                  setPopupTitle("⚠️ Tank Action");
+                  setPopupTitle("⚠️ Recommended Action");
                   setPopupBody(
                     "Predictive system suggests preventive action. Please turn ON the motor and monitor tank level."
                   );
@@ -392,7 +403,7 @@ export default function Dashboard() {
             }}
           >
             <Text style={[styles.modeBtnText, tankViewMode === "worst" && styles.modeBtnTextActive]}>
-              Tank Worst Case: {tankViewMode === "worst" ? "ON" : "OFF"}
+              Storage Worst Case: {tankViewMode === "worst" ? "ON" : "OFF"}
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
@@ -420,12 +431,12 @@ export default function Dashboard() {
             }}
           >
             <Text style={[styles.modeBtnText, pumpViewMode === "worst" && styles.modeBtnTextActive]}>
-              Pump Worst Case: {pumpViewMode === "worst" ? "ON" : "OFF"}
+              Equipment Worst Case: {pumpViewMode === "worst" ? "ON" : "OFF"}
             </Text>
           </TouchableOpacity>
         </View>
 
-        <Text style={styles.sectionTitle}>Water Level</Text>
+        <Text style={styles.sectionTitle}>Capacity Level</Text>
 
         {/* TANK */}
         <View style={[styles.tank, glow]}>
@@ -454,20 +465,20 @@ export default function Dashboard() {
         {(supervisorAnalysis || aiSummary) && (
           <Animated.View style={[styles.analysisCard, { opacity: cardAnim, transform: [{ translateY: cardAnim.interpolate({ inputRange: [0, 1], outputRange: [10, 0] }) }] }]}>
             <View style={styles.analysisHeader}>
-              <Text style={styles.analysisTitle}>🤖 AI Assessment</Text>
+              <Text style={styles.analysisTitle}>🤖 AI Operations Assessment</Text>
               <View style={[styles.riskBadge, {
                 backgroundColor: riskLevel === "CRITICAL" ? "#ef4444" :
                                 riskLevel === "HIGH" ? "#f59e0b" :
                                 riskLevel === "MEDIUM" ? "#eab308" : "#22c55e"
               }]}>
                 <Text style={styles.riskBadgeText}>
-                  {(riskScore * 100).toFixed(0)}% Risk
+                  {(riskScore * 100).toFixed(0)}% Operational Risk
                 </Text>
               </View>
             </View>
-            <Text style={styles.analysisText}>{aiSummary || supervisorAnalysis}</Text>
+            <Text style={styles.analysisText}>{analysisCopy}</Text>
             {!!aiPriority && !!aiAction && (
-              <Text style={styles.cardSubtitle}>Priority: {aiPriority} | Action: {aiAction}</Text>
+              <Text style={styles.cardSubtitle}>Priority: {aiPriority} | Action: {actionCopy}</Text>
             )}
           </Animated.View>
         )}
@@ -475,7 +486,7 @@ export default function Dashboard() {
         {/* PUMP STATUS CARD */}
         {pumpStatus && (
           <Animated.View style={[styles.card, { opacity: cardAnim }]}>
-            <Text style={styles.cardTitle}>Pump Health Summary</Text>
+            <Text style={styles.cardTitle}>Equipment Health Summary</Text>
             <Text>ID: {pumpStatus.pump_id}</Text>
             <View style={[styles.riskBadge, { backgroundColor: pumpBadgeColor, alignSelf: "flex-start", marginTop: 8 }]}>
               <Text style={styles.riskBadgeText}>{pumpSummaryLevel}</Text>
@@ -490,14 +501,14 @@ export default function Dashboard() {
         {/* TASK CARD */}
         {topTask && (
           <Animated.View style={[styles.card, { opacity: cardAnim }]}>
-            <Text style={styles.cardTitle}>Top Priority Task</Text>
+            <Text style={styles.cardTitle}>Priority Task</Text>
             <Text>{topTask.title}</Text>
             <Text>Priority: {topTask.priority}</Text>
             <Text>Status: {topTask.status || "OPEN"}</Text>
           </Animated.View>
         )}
         <Animated.View style={[styles.card, { opacity: cardAnim }]}>
-          <Text style={styles.cardTitle}>Tank Action</Text>
+          <Text style={styles.cardTitle}>Recommended Action</Text>
           <Text>{tankActionText}</Text>
         </Animated.View>
       </ScrollView>

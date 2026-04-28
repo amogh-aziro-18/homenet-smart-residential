@@ -179,12 +179,20 @@ def _supervisor_agent_plan(system_state: Dict[str, Any], mode: str) -> Dict[str,
 
 def _pick_technician_name(langgraph_result: Dict[str, Any]) -> str:
     assignments = langgraph_result.get("routing_assignments", []) or []
+
+    # If LangGraph already assigned someone, use that
     if assignments and isinstance(assignments[0], dict):
         return assignments[0].get("technician_name") or "Technician A"
-    # Deterministic fallback assignment from technician data source.
+
+    # Rotating fallback assignment from technician CSV
     candidates = get_available_pump_technicians()
+
     if candidates:
-        return str(candidates[0].get("name", "Technician A"))
+        import time
+
+        idx = int(time.time() // 10) % len(candidates)
+        return str(candidates[idx].get("name", "Technician A"))
+
     return "Technician A"
 
 

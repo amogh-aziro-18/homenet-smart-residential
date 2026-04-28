@@ -2,7 +2,7 @@
 import json
 from datetime import datetime, timezone
 import joblib
-
+import pandas as pd
 
 ARTIFACT_DIR = "models/demand_forecast/artifacts"
 
@@ -82,6 +82,30 @@ def _recommendation_text(level: str, tank_pct: float = None) -> str:
         return "Monitor demand; consider pump runtime adjustment during peak hours."
     return "Normal consumption pattern; no immediate action required."
 
+def _load_realtime_bias():
+    path = "data/realtime/consumption_history.csv"
+
+    if not os.path.exists(path):
+        return 1.0
+
+    try:
+        df = pd.read_csv(path)
+
+        if len(df) < 5:
+            return 1.0
+
+        recent = df["consumption_liters"].tail(12).mean()
+        overall = df["consumption_liters"].mean()
+
+        if overall <= 0:
+            return 1.0
+
+        bias = recent / overall
+
+        return max(0.85, min(1.30, bias))
+
+    except:
+        return 1.0
 
 def forecast_water_demand(asset_id: str, horizon_hours: int, tank_pct: float = None) -> dict:
     """
@@ -115,6 +139,14 @@ def forecast_water_demand(asset_id: str, horizon_hours: int, tank_pct: float = N
         )
 
     # Adjust demand level based on tank percentage if provided
+    bias = _load_realtime_bias()
+    total = total * bias
+
+    for row in series:
+        row["value"] = round(row["value"] * bias, 2)
+        row["lower"] = round(row["lower"] * bias, 2)
+        row["upper"] = round(row["upper"] * bias, 2)
+
     level = _demand_level(total, tank_pct=tank_pct)
     recommendation = _recommendation_text(level, tank_pct=tank_pct)
 

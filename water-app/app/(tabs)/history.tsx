@@ -75,6 +75,11 @@ export default function History() {
     }
   };
 
+  const pharmaText = (value: string) =>
+    value
+      .replace(/Inspect Pump/gi, "Inspect Equipment")
+      .replace(/Schedule tanker refill/gi, "Schedule Material Refill");
+
   const renderTaskItem = ({ item }: { item: any }) => {
     const isCritical = item.priority === "CRITICAL";
     const isHigh = item.priority === "HIGH";
@@ -91,7 +96,7 @@ export default function History() {
         <View style={styles.taskHeader}>
           <View style={{ flex: 1 }}>
             <Text style={styles.taskTime}>⏰ Created: {taskTime}</Text>
-            <Text style={styles.taskTitle}>{item.title}</Text>
+            <Text style={styles.taskTitle}>{pharmaText(String(item.title || ""))}</Text>
           </View>
           <View
             style={[
@@ -107,7 +112,7 @@ export default function History() {
         </View>
 
         {/* Description */}
-        <Text style={styles.taskDesc}>{item.description}</Text>
+        <Text style={styles.taskDesc}>{pharmaText(String(item.description || ""))}</Text>
 
         {/* Assignment/dispatch status - data-driven from task status */}
         {(isCritical || isHigh) && (

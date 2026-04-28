@@ -71,6 +71,22 @@ export default function Details() {
     return "#22c55e";
   };
 
+  const pharmaText = (value: string) =>
+    value
+      .replace(/Water level/gi, "Capacity level")
+      .replace(/water level/gi, "capacity level")
+      .replace(/Tank/gi, "Storage")
+      .replace(/tank/gi, "storage")
+      .replace(/Pump/gi, "Equipment")
+      .replace(/pump/gi, "equipment")
+      .replace(/Inspect Pump/gi, "Inspect Equipment")
+      .replace(/Schedule tanker refill/gi, "Schedule Material Refill")
+      .replace(/Emergency refill/gi, "Emergency resupply")
+      .replace(/schedule refill/gi, "schedule resupply")
+      .replace(/service outages/gi, "supply disruptions")
+      .replace(/outages/gi, "supply disruptions")
+      .replace(/outage/gi, "supply disruption");
+
   const maintenance = waterData?.maintenance;
   const maintenanceSignals = maintenance?.signals || {};
   const routedTechnician = waterData?.technician_assignment || null;
@@ -113,8 +129,20 @@ export default function Details() {
     routedTechnician?.task_type ||
     primaryAssignment?.task_type ||
     fallbackTask?.title ||
-    "Inspect Pump";
+    "Inspect Equipment";
   const displayTechName = assignedTechName;
+  const displayTaskType = pharmaText(String(assignedTaskType || ""));
+  const displayReasoning = pharmaText(String(waterData?.ai_reasoning || "AI reasoning not available."));
+  const displayAction = String(
+    waterData?.ai_action ||
+      (waterData?.tank_status?.level_percentage >= 70
+        ? "monitor"
+        : waterData?.tank_status?.level_percentage >= 30
+        ? "schedule_refill"
+        : "emergency_refill")
+  )
+    .replace(/schedule_refill/gi, "schedule_resupply")
+    .replace(/emergency_refill/gi, "emergency_resupply");
   const hasTechnicianDispatch =
     Boolean(routedTechnician) ||
     Boolean(primaryAssignment) ||
@@ -146,14 +174,14 @@ export default function Details() {
         contentContainerStyle={styles.container}
         showsVerticalScrollIndicator={false}
       >
-        <Text style={styles.pageTitle}>System Details</Text>
+        <Text style={styles.pageTitle}>Operations Insights</Text>
 
         {/* RISK LEVEL + AI ANALYSIS - COMBINED */}
         {waterData && (
           <View style={styles.statusCard}>
-            <Text style={styles.sectionTitle}>🤖 SUMMARY</Text>
+            <Text style={styles.sectionTitle}>🤖 Operations Summary</Text>
             <View style={styles.aiAnalysisContent}>
-              {/* Water Level Status */}
+              {/* Capacity Level Status */}
               <View style={[styles.statusIndicator, {
                 backgroundColor: waterData.tank_status?.level_percentage >= 70 ? "#f0fdf4" :
                                 waterData.tank_status?.level_percentage >= 30 ? "#fffbeb" : "#fef2f2"
@@ -166,9 +194,9 @@ export default function Details() {
                    waterData.tank_status?.level_percentage >= 30 ? "⚠️" : "🚨"}
                 </Text>
                 <Text style={styles.statusText}>
-                  {waterData.tank_status?.level_percentage >= 70 ? "Water level is healthy. No immediate action required." :
-                   waterData.tank_status?.level_percentage >= 30 ? "Water level is low. Schedule refill soon." :
-                   "Water level is CRITICAL. Emergency refill required!"}
+                  {waterData.tank_status?.level_percentage >= 70 ? "Capacity level is healthy. No immediate action required." :
+                   waterData.tank_status?.level_percentage >= 30 ? "Capacity level is low. Schedule material resupply soon." :
+                   "Capacity level is CRITICAL. Emergency resupply required!"}
                 </Text>
               </View>
 
@@ -176,7 +204,7 @@ export default function Details() {
               <View style={styles.reasoningBox}>
                 <Text style={styles.reasoningTitle}>Reasoning:</Text>
                 <Text style={styles.reasoningText}>
-                  {waterData.ai_reasoning || "AI reasoning not available."}
+                  {displayReasoning}
                 </Text>
               </View>
 
@@ -196,8 +224,7 @@ export default function Details() {
               <View style={styles.actionBox}>
                 <Text style={styles.actionTitle}>Recommended Action:</Text>
                 <Text style={styles.actionValue}>
-                  {waterData.ai_action || (waterData.tank_status?.level_percentage >= 70 ? "monitor" :
-                   waterData.tank_status?.level_percentage >= 30 ? "schedule_refill" : "emergency_refill")}
+                  {displayAction}
                 </Text>
               </View>
             </View>
@@ -305,7 +332,7 @@ export default function Details() {
             </View>
             <View style={styles.dispatchRow}>
               <Text style={styles.dispatchLabel}>Assignment</Text>
-              <Text style={styles.dispatchValue}>{assignedTaskType}</Text>
+              <Text style={styles.dispatchValue}>{displayTaskType}</Text>
             </View>
             <Text style={styles.dispatchSubtext}>Live routing reference: {displayTechName}</Text>
           </View>
@@ -341,7 +368,7 @@ export default function Details() {
         {/* FORECAST */}
         {forecast && (
           <View style={styles.statusCard}>
-            <Text style={styles.sectionTitle}>📈 24-Hour Forecast</Text>
+            <Text style={styles.sectionTitle}>📈 24-Hour Demand Forecast</Text>
             <View style={styles.forecastItem}>
               <Text style={styles.forecastLabel}>Demand Level:</Text>
               <Text style={[styles.forecastValue, {
@@ -354,7 +381,7 @@ export default function Details() {
             </View>
             <View style={styles.forecastItem}>
               <Text style={styles.forecastLabel}>Forecast Total:</Text>
-              <Text style={styles.forecastValue}>{forecast.forecast_total?.toFixed(0) || "N/A"} L</Text>
+              <Text style={styles.forecastValue}>{forecast.forecast_total?.toFixed(0) || "N/A"} Units</Text>
             </View>
             <View style={styles.forecastItem}>
               <Text style={styles.forecastLabel}>Confidence:</Text>

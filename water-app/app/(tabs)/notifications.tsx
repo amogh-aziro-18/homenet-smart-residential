@@ -66,6 +66,13 @@ export default function Notifications() {
     return "checkmark-circle";
   };
 
+  const pharmaText = (value: string) =>
+    value
+      .replace(/\bTANK\b/g, "STORAGE")
+      .replace(/\bPUMP\b/g, "EQUIPMENT")
+      .replace(/Tank Critical/gi, "Storage Critical")
+      .replace(/Tank Warning/gi, "Storage Warning");
+
   const renderAlertItem = (item: any, idx: number) => (
     <View
       key={idx}
@@ -88,18 +95,18 @@ export default function Notifications() {
               { color: getSeverityColor(item.severity) },
             ]}
           >
-            {item.asset || item.category || item.severity}
+            {pharmaText(String(item.asset || item.category || item.severity))}
           </Text>
         </View>
         <Text style={styles.alertTime}>
           {new Date(item.created_at || Date.now()).toLocaleTimeString()}
         </Text>
       </View>
-      <Text style={styles.alertMessage}>{item.title}</Text>
-      <Text style={styles.alertDescription}>{item.message}</Text>
+      <Text style={styles.alertMessage}>{pharmaText(String(item.title || ""))}</Text>
+      <Text style={styles.alertDescription}>{pharmaText(String(item.message || ""))}</Text>
       {!!item.action && <Text style={styles.actionText}>Action: {item.action}</Text>}
       {!!item.category && (
-        <Text style={styles.categoryText}>Category: {item.category}</Text>
+        <Text style={styles.categoryText}>Category: {pharmaText(String(item.category || ""))}</Text>
       )}
       {item.related_task_id && (
         <View style={styles.taskLink}>
@@ -130,7 +137,7 @@ export default function Notifications() {
   return (
     <LinearGradient colors={["#0ea5e9", "#e0f2fe"]} style={{ flex: 1 }}>
       <ScrollView contentContainerStyle={styles.container}>
-        <Text style={styles.title}>🔔 Alert History</Text>
+        <Text style={styles.title}>🔔 Compliance Alerts</Text>
         <View style={styles.filterRow}>
           {(["BOTH", "TANK", "PUMP"] as const).map((key) => (
             <TouchableOpacity
@@ -139,7 +146,7 @@ export default function Notifications() {
               onPress={() => setFilter(key)}
             >
               <Text style={[styles.filterChipText, filter === key && styles.filterChipTextActive]}>
-                {key}
+                {key === "TANK" ? "STORAGE" : key === "PUMP" ? "EQUIPMENT" : key}
               </Text>
             </TouchableOpacity>
           ))}
