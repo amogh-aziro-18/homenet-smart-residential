@@ -1,6 +1,6 @@
 ﻿import os
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import joblib
 import pandas as pd
 
@@ -82,8 +82,13 @@ def _recommendation_text(level: str, tank_pct: float = None) -> str:
         return "Monitor demand; consider pump runtime adjustment during peak hours."
     return "Normal consumption pattern; no immediate action required."
 
-def _load_realtime_bias():
-    path = "data/realtime/consumption_history.csv"
+def _load_realtime_bias(tank_id: str | None = None):
+    if tank_id:
+        path = f"data/realtime/{tank_id}.csv"
+    else:
+        path = "data/realtime/consumption_history.csv"
+
+    print(f"[DEBUG] Using file: {path}")
 
     if not os.path.exists(path):
         return 1.0
@@ -107,10 +112,17 @@ def _load_realtime_bias():
     except:
         return 1.0
 
-def forecast_water_demand(asset_id: str, horizon_hours: int, tank_pct: float = None) -> dict:
+def forecast_water_demand(
+    asset_id: str,
+    horizon_hours: int,
+    tank_pct: float = None,
+    tank_id: str | None = None,
+) -> dict:
     """
     Forecast water demand for next N hours.
     Optionally accepts tank_pct to adjust urgency based on current tank level.
+    tank_id: Optional. When set, realtime bias is loaded from data/realtime/{tank_id}.csv;
+    otherwise uses data/realtime/consumption_history.csv. Model selection always uses asset_id.
     Output format is agent-friendly and consistent.
     """
     model, meta = _load_model_for_asset(asset_id)
@@ -139,13 +151,29 @@ def forecast_water_demand(asset_id: str, horizon_hours: int, tank_pct: float = N
         )
 
     # Adjust demand level based on tank percentage if provided
-    bias = _load_realtime_bias()
+    bias = _load_realtime_bias(tank_id=tank_id)
+    print(f"[DEBUG] Bias for {tank_id}: {bias}")
+
     total = total * bias
+    # 🔥 Tank-level adjustment (THIS FIXES YOUR ISSUE)
+    if tank_pct is not None:
+        level_factor = 1 + (1 - tank_pct / 100.0)
+        print(f"[DEBUG] Tank {tank_id} level factor: {level_factor}")
+        total = total * level_factor
 
     for row in series:
-        row["value"] = round(row["value"] * bias, 2)
+        adjusted = row["value"] * bias
+
+        if tank_pct is not None:
+            adjusted = adjusted * (1 + (1 - tank_pct / 100.0))
+
+        row["value"] = round(adjusted, 2)
         row["lower"] = round(row["lower"] * bias, 2)
         row["upper"] = round(row["upper"] * bias, 2)
+
+    start_time = datetime.now(timezone.utc)
+    for i, row in enumerate(series):
+        row["timestamp"] = (start_time + timedelta(hours=i)).isoformat()
 
     level = _demand_level(total, tank_pct=tank_pct)
     recommendation = _recommendation_text(level, tank_pct=tank_pct)
@@ -216,17 +244,28 @@ def pretty_print_forecast(result: dict) -> None:
 # ---------------------------------------------------------------------
 # ✅ BACKWARD + API COMPATIBILITY WRAPPER
 # --------------------------------------------------------------------- 
-def predict_demand(building_id: str, horizon_hours: int = 24, tank_pct: float = None) -> dict:
+def predict_demand(
+    building_id: str,
+    horizon_hours: int = 24,
+    tank_pct: float = None,
+    tank_id: str | None = None,
+) -> dict:
     """
     Wrapper so that FastAPI routes can call a consistent name:
-        predict_demand(building_id="BLD_001", horizon_hours=24, tank_pct=26)
+        predict_demand(building_id="BLD_001", horizon_hours=24, tank_pct=26, tank_id="T001")
 
     Internally uses your working:
-        forecast_water_demand(asset_id=..., horizon_hours=..., tank_pct=...)
-    
+        forecast_water_demand(asset_id=..., horizon_hours=..., tank_pct=..., tank_id=...)
+
     tank_pct: Optional. Current tank level percentage. If provided, adjusts demand urgency.
+    tank_id: Optional. Per-tank CSV for realtime bias; omit to use consumption_history.csv.
     """
-    return forecast_water_demand(asset_id=building_id, horizon_hours=horizon_hours, tank_pct=tank_pct)
+    return forecast_water_demand(
+        asset_id=building_id,
+        horizon_hours=horizon_hours,
+        tank_pct=tank_pct,
+        tank_id=tank_id,
+    )
 if __name__ == "__main__":
     # Change asset_id based on your trained groups (BLD_001 / BLD_002)
     out = forecast_water_demand(asset_id="BLD_001", horizon_hours=24)

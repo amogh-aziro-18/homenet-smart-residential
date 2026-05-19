@@ -11,7 +11,7 @@ from api.routes import water_state
 
 from ingestion.mqtt_consumer import start_consumer
 
-app = FastAPI(title="HOMENET Water POC")
+app = FastAPI(title="PHARMANET Asset Monitoring POC")
 
 app.state.notification_service = NotificationService()
 

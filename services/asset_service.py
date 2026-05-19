@@ -14,22 +14,128 @@ CONFIG = {
     "pressure_low": 30,
 }
 
+# Shared live telemetry thresholds (orchestrator + asset service)
+TELEMETRY_VIB_CRITICAL = 11.0
+TELEMETRY_TEMP_CRITICAL = 80.0
+TELEMETRY_VIB_HIGH = 8.0
+TELEMETRY_TEMP_HIGH = 65.0
+
+
+def _float_or_none(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def pump_insight_status(vib: Optional[float], temp: Optional[float]) -> str:
+    if vib is None or temp is None:
+        return "NO_DATA"
+    if vib > TELEMETRY_VIB_CRITICAL or temp > TELEMETRY_TEMP_CRITICAL:
+        return "CRITICAL"
+    if vib > TELEMETRY_VIB_HIGH or temp > TELEMETRY_TEMP_HIGH:
+        return "HIGH"
+    return "NORMAL"
+
+
+def pump_telemetry_severity(pump: Dict[str, Any]) -> int:
+    vib = _float_or_none(pump.get("vibration_mm_s"))
+    temp = _float_or_none(pump.get("temperature_celsius"))
+    if vib is None and temp is None:
+        return 0
+    if (vib is not None and vib > TELEMETRY_VIB_CRITICAL) or (
+        temp is not None and temp > TELEMETRY_TEMP_CRITICAL
+    ):
+        return 3
+    if (vib is not None and vib > TELEMETRY_VIB_HIGH) or (
+        temp is not None and temp > TELEMETRY_TEMP_HIGH
+    ):
+        return 2
+    return 1
+
+
+def _pump_severity_sort_key(pump: Dict[str, Any]) -> tuple:
+    return (
+        pump_telemetry_severity(pump),
+        _float_or_none(pump.get("vibration_mm_s")) or 0.0,
+        str(pump.get("pump_id", "")),
+    )
+
+
 # -------- REAL-TIME STATE (MQTT) --------
-latest_state = {
-    "pump": None,
-    "tank": None,
-    "consumption": None
+latest_state: Dict[str, Any] = {
+    "pumps": {},
+    "tanks": {},
+    "consumption": {},
 }
 
-def update_pump(data):
-    latest_state["pump"] = data
 
-def update_tank(data):
-    latest_state["tank"] = data
+def update_pump(data: Dict[str, Any]) -> None:
+    print(f"[MQTT] update_pump incoming: {data}")
+    pid = data.get("pump_id")
+    if pid is None:
+        pid = "__default__"
+    latest_state["pumps"][str(pid)] = data
+    print(f"[MQTT] latest_state pumps: {list(latest_state['pumps'].keys())}")
 
-def update_consumption(data):
-    latest_state["consumption"] = data
 
+def update_tank(data: Dict[str, Any]) -> None:
+    print(f"[MQTT] update_tank incoming: {data}")
+    tid = data.get("tank_id")
+    if tid is None:
+        tid = "__default__"
+    latest_state["tanks"][str(tid)] = data
+    print(f"[MQTT] latest_state tanks: {list(latest_state['tanks'].keys())}")
+
+
+def update_consumption(data: Dict[str, Any]) -> None:
+    bid = data.get("building_id")
+    if bid is None:
+        bid = "__default__"
+    latest_state["consumption"][str(bid)] = data
+
+
+def _select_tank_for_building(building_id: str) -> Optional[Dict[str, Any]]:
+    tanks = latest_state["tanks"]
+    if not tanks:
+        return None
+    values = list(tanks.values())
+    if len(values) == 1:
+        return values[0]
+    bid = str(building_id)
+    filtered = [t for t in values if str(t.get("building_id", "")) == bid]
+    if filtered:
+        return min(filtered, key=lambda t: str(t.get("tank_id", "")))
+    return min(values, key=lambda t: str(t.get("tank_id", "")))
+
+
+def _select_worst_pump_for_building(building_id: str) -> Optional[Dict[str, Any]]:
+    """Latest MQTT mode: worst telemetry severity, not lowest pump_id."""
+    pumps = latest_state["pumps"]
+    if not pumps:
+        return None
+    values = list(pumps.values())
+    if len(values) == 1:
+        return values[0]
+    bid = str(building_id)
+    filtered = [p for p in values if str(p.get("building_id", "")) == bid]
+    pool = filtered if filtered else values
+    return max(pool, key=_pump_severity_sort_key)
+
+def _get_all_tanks_for_building(building_id: str):
+    tanks = latest_state["tanks"]
+    if not tanks:
+        return []
+    return list(tanks.values())
+
+
+def _get_all_pumps_for_building(building_id: str):
+    pumps = latest_state["pumps"]
+    if not pumps:
+        return []
+    return list(pumps.values())
 
 class AssetService:
     def __init__(
@@ -116,6 +222,7 @@ class AssetService:
             "current_level_liters": current_level,
             "level_percentage": level_pct,
             "level_state": level_state,
+            "type": row.get("type"),
         }
 
     def _derive_pump_signals(self, row: Dict[str, Any]) -> Dict[str, bool]:
@@ -218,28 +325,34 @@ class AssetService:
             return {"status": "not_found", "building_id": building_id}
 
         if mode == "latest":
-            if latest_state["tank"] is not None:
-                tank = latest_state["tank"]
-
+            tank = _select_tank_for_building(building_id)
+            if tank is not None:
                 level = float(tank.get("level_percentage", 0))
 
                 # 🔥 AUTO WORST CASE
                 if level <= 30:
-                    level_state = "critical"
+                    level_state = "CRITICAL"
                 elif level <= 50:
-                    level_state = "warning"
+                    level_state = "LOW"
                 else:
-                    level_state = "normal"
+                    level_state = "NORMAL"
+
+                capacity = float(tank.get("capacity_liters") or 5000)
+
+                current_level = tank.get("current_level_liters")
+                if current_level is None:
+                    current_level = round((level / 100.0) * capacity, 1)
 
                 return {
                     "status": "ok",
                     "building_id": building_id,
                     "tank_id": tank.get("tank_id"),
                     "timestamp": str(tank.get("timestamp")),
-                    "capacity_liters": tank.get("capacity_liters"),
-                    "current_level_liters": tank.get("current_level_liters"),
+                    "capacity_liters": capacity,
+                    "current_level_liters": current_level,
                     "level_percentage": level,
                     "level_state": level_state,
+                    "type": tank.get("type"),
                 }
 
             # ❌ REMOVE CSV FALLBACK (for now)
@@ -299,9 +412,9 @@ class AssetService:
             return {"status": "not_found", "building_id": building_id, "asset": "pump"}
 
         if mode == "latest":
-            if latest_state["pump"] is not None:
-                pump = latest_state["pump"].copy()
-                return self._format_pump_status(building_id, pump)
+            pump = _select_worst_pump_for_building(building_id)
+            if pump is not None:
+                return self._format_pump_status(building_id, pump.copy())
             return {"status": "no_data"}
 
         elif mode == "worst":
@@ -357,6 +470,51 @@ class AssetService:
             at_time=at_time,
         )
 
+        all_tanks = _get_all_tanks_for_building(building_id)
+        all_pumps = _get_all_pumps_for_building(building_id)
+
+        formatted_tanks = []
+        for t in all_tanks:
+            level = float(t.get("level_percentage", 0))
+            capacity = float(t.get("capacity_liters") or 5000)
+
+            if level <= 30:
+                level_state = "CRITICAL"
+            elif level <= 50:
+                level_state = "LOW"
+            else:
+                level_state = "NORMAL"
+
+            formatted_tanks.append(
+                {
+                    "tank_id": t.get("tank_id"),
+                    "level_percentage": level,
+                    "level_state": level_state,
+                    "timestamp": t.get("timestamp"),
+                    "type": t.get("type"),
+                }
+            )
+
+        formatted_pumps = []
+        for p in all_pumps:
+            pump_entry: Dict[str, Any] = {
+                "pump_id": p.get("pump_id"),
+                "tank_id": p.get("tank_id"),
+                "status": p.get("status"),
+                "timestamp": p.get("timestamp"),
+            }
+            for key in (
+                "vibration_mm_s",
+                "temperature_celsius",
+                "pressure_psi",
+                "flow_rate_lpm",
+                "current_amps",
+                "health",
+            ):
+                if key in p and p.get(key) is not None:
+                    pump_entry[key] = p.get(key)
+            formatted_pumps.append(pump_entry)
+
         now_iso = pd.Timestamp.utcnow().isoformat()
         return {
             "building_id": building_id,
@@ -371,9 +529,16 @@ class AssetService:
                 "water": {
                     "tank": tank_status,
                     "pump": pump_status,
+                    "tanks": formatted_tanks, # NEW
+                    "pumps": formatted_pumps, # NEW
                 }
             },
             # Backward compatibility for current UI consumers.
             "tank_status": tank_status,
             "pump_status": pump_status,
         }
+
+
+def format_pump_status_for_building(building_id: str, row: Dict[str, Any]) -> Dict[str, Any]:
+    """Format MQTT pump row for supervisor / maintenance consumers."""
+    return AssetService()._format_pump_status(building_id, row)
