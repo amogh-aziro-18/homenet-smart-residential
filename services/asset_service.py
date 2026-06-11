@@ -7,12 +7,24 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 
 CONFIG = {
-    "tank_low": 30,
+    # Display / ops bands: blue (NORMAL) only above 50%; 30% is LOW (amber), not normal.
+    "tank_low": 50,
     "tank_critical": 20,
     "vibration_high": 10,
     "temperature_high": 70,
     "pressure_low": 30,
 }
+
+
+def derive_level_state(level_pct: float) -> str:
+    """Shared tank band: CRITICAL <=20%, LOW <=50%, NORMAL >50% (blue)."""
+    pct = float(level_pct)
+    if pct <= CONFIG["tank_critical"]:
+        return "CRITICAL"
+    if pct <= CONFIG["tank_low"]:
+        return "LOW"
+    return "NORMAL"
+
 
 # Shared live telemetry thresholds (orchestrator + asset service)
 TELEMETRY_VIB_CRITICAL = 11.0
@@ -54,6 +66,53 @@ def pump_telemetry_severity(pump: Dict[str, Any]) -> int:
     ):
         return 2
     return 1
+
+
+def _telemetry_age_seconds(timestamp: Any) -> Optional[float]:
+    if timestamp is None:
+        return None
+    try:
+        ts = pd.to_datetime(timestamp, utc=True)
+        return max(0.0, (pd.Timestamp.now(tz="UTC") - ts).total_seconds())
+    except Exception:
+        return None
+
+
+def compute_site_live_status(
+    tanks: List[Dict[str, Any]],
+    pumps: List[Dict[str, Any]],
+    *,
+    stale_after_seconds: float = 15.0,
+) -> Dict[str, Any]:
+    ages: List[float] = []
+    for row in tanks or []:
+        age = row.get("telemetry_age_seconds")
+        if age is not None:
+            ages.append(float(age))
+    for row in pumps or []:
+        age = row.get("telemetry_age_seconds")
+        if age is not None:
+            ages.append(float(age))
+
+    if not tanks and not pumps:
+        return {
+            "status": "stale",
+            "max_age_seconds": None,
+            "message": "No live MQTT telemetry — start simulator",
+        }
+
+    max_age = max(ages) if ages else 9999.0
+    if max_age > stale_after_seconds:
+        return {
+            "status": "stale",
+            "max_age_seconds": round(max_age, 1),
+            "message": "Live feed stale — restart simulator",
+        }
+    return {
+        "status": "ok",
+        "max_age_seconds": round(max_age, 1),
+        "message": "Live",
+    }
 
 
 def _pump_severity_sort_key(pump: Dict[str, Any]) -> tuple:
@@ -107,8 +166,8 @@ def _select_tank_for_building(building_id: str) -> Optional[Dict[str, Any]]:
     bid = str(building_id)
     filtered = [t for t in values if str(t.get("building_id", "")) == bid]
     if filtered:
-        return min(filtered, key=lambda t: str(t.get("tank_id", "")))
-    return min(values, key=lambda t: str(t.get("tank_id", "")))
+        return min(filtered, key=lambda t: float(t.get("level_percentage", 0.0)))
+    return min(values, key=lambda t: float(t.get("level_percentage", 0.0)))
 
 
 def _select_worst_pump_for_building(building_id: str) -> Optional[Dict[str, Any]]:
@@ -200,11 +259,7 @@ class AssetService:
         return df.to_dict(orient="records")
 
     def _derive_level_state(self, level_pct: float) -> str:
-        if level_pct <= CONFIG["tank_critical"]:
-            return "CRITICAL"
-        if level_pct <= CONFIG["tank_low"]:
-            return "LOW"
-        return "NORMAL"
+        return derive_level_state(level_pct)
 
     def _format_tank_status(self, building_id: str, row: Dict[str, Any]) -> Dict[str, Any]:
         level_pct = float(row.get("level_percentage", 0.0))
@@ -328,14 +383,7 @@ class AssetService:
             tank = _select_tank_for_building(building_id)
             if tank is not None:
                 level = float(tank.get("level_percentage", 0))
-
-                # 🔥 AUTO WORST CASE
-                if level <= 30:
-                    level_state = "CRITICAL"
-                elif level <= 50:
-                    level_state = "LOW"
-                else:
-                    level_state = "NORMAL"
+                level_state = derive_level_state(level)
 
                 capacity = float(tank.get("capacity_liters") or 5000)
 
@@ -477,13 +525,7 @@ class AssetService:
         for t in all_tanks:
             level = float(t.get("level_percentage", 0))
             capacity = float(t.get("capacity_liters") or 5000)
-
-            if level <= 30:
-                level_state = "CRITICAL"
-            elif level <= 50:
-                level_state = "LOW"
-            else:
-                level_state = "NORMAL"
+            level_state = derive_level_state(level)
 
             formatted_tanks.append(
                 {
@@ -491,6 +533,7 @@ class AssetService:
                     "level_percentage": level,
                     "level_state": level_state,
                     "timestamp": t.get("timestamp"),
+                    "telemetry_age_seconds": _telemetry_age_seconds(t.get("timestamp")),
                     "type": t.get("type"),
                 }
             )
@@ -513,8 +556,12 @@ class AssetService:
             ):
                 if key in p and p.get(key) is not None:
                     pump_entry[key] = p.get(key)
+            pump_entry["telemetry_age_seconds"] = _telemetry_age_seconds(
+                p.get("timestamp")
+            )
             formatted_pumps.append(pump_entry)
 
+        site_live = compute_site_live_status(formatted_tanks, formatted_pumps)
         now_iso = pd.Timestamp.utcnow().isoformat()
         return {
             "building_id": building_id,
@@ -525,6 +572,7 @@ class AssetService:
             },
             "at_time": at_time,
             "timestamp": now_iso,
+            "site_live_status": site_live,
             "assets": {
                 "water": {
                     "tank": tank_status,

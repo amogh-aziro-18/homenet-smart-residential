@@ -1,4 +1,8 @@
-# Python
+# =============================================================================
+# PharmaNET / HOMENET — root .gitignore
+# =============================================================================
+
+# --- Python ---
 __pycache__/
 *.py[cod]
 *$py.class
@@ -10,6 +14,7 @@ dist/
 *.egg-info/
 .eggs/
 pip-wheel-metadata/
+*.so
 
 # Virtual environments
 .venv/
@@ -24,52 +29,83 @@ ENV/
 .coverage
 .coverage.*
 htmlcov/
+.tox/
+.nox/
 
-# IDE / OS files
-.idea/
-.vscode/
-*.swp
-*.swo
-.DS_Store
-Thumbs.db
-
-# Logs
-*.log
-logs/
-
-# Local environment / secrets
+# --- Secrets & local environment (never commit) ---
 .env
-.env.*
+**/.env
 !.env.example
+!**/.env.example
+.env.local
+**/.env.local
+.env.*.local
 *.pem
 *.key
 *.crt
+*.p12
+*.p8
+*.jks
+*.mobileprovision
 
-# SQLite / local runtime data
+# --- SQLite / local DB runtime ---
 *.db
 *.sqlite
 *.sqlite3
 
-# Jupyter
+# --- Jupyter ---
 .ipynb_checkpoints/
 
-# Node / Expo (water-app)
+# --- Node (repo root — avoid accidental install at top level) ---
+node_modules/
+
+# --- Expo / React Native (water-app) ---
 water-app/node_modules/
 water-app/.expo/
 water-app/.expo-shared/
 water-app/dist/
 water-app/web-build/
+water-app/expo-env.d.ts
 water-app/.npm/
+water-app/.yarn/
+water-app/.pnp.*
 water-app/npm-debug.log*
 water-app/yarn-debug.log*
 water-app/yarn-error.log*
-water-app/.yarn/
-water-app/.pnp.*
+water-app/*.tsbuildinfo
+water-app/.metro-health-check*
 
-# Generated reports / temporary local docs
+# Native prebuild outputs (if ever generated)
+water-app/ios/
+water-app/android/
+water-app/.kotlin/
+
+# --- Runtime / simulator output (regenerated locally) ---
+data/realtime/
+
+# Local API / smoke-test JSON dumps (repo root)
+out_*.json
+
+# --- Logs & temp ---
+*.log
+logs/
 *.tmp
 *.temp
 
-# Keep sample data tracked
+# --- IDE / editor ---
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.cursor/
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+
+# --- Keep tracked sample data ---
+!data/samples/
 !data/samples/*.csv
-data/realtime/

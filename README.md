@@ -1,302 +1,290 @@
-# HOMENET Smart Residential Water Management POC
+# PharmaNET — Smart Pharmaceutical Utility Operations POC
 
-Production-style POC for predictive water infrastructure monitoring using:
-- FastAPI backend
-- LangGraph multi-agent workflow
-- Prophet demand forecasting
-- XGBoost predictive maintenance
-- Expo/React Native mobile UI
+**Author:** Amogh D R
 
-This README is updated for the current architecture and includes exact local setup steps for running backend + mobile app on a new machine.
+PharmaNET is a proof-of-concept for intelligent pharmaceutical utility operations at **BLD_001**. It connects live storage telemetry, demand forecasting, predictive equipment maintenance, and automated task assignment into a single supervisor workflow — surfaced on a mobile **Operations Hub** for leadership and floor teams.
 
 ---
 
-## 1) What This System Does
+## What This System Does
 
-- Monitors tank and pump conditions from sample datasets
-- Runs AI + ML to predict:
-  - water demand risk (24 hours)
-  - pump failure risk
-- Generates:
-  - alerts
-  - tasks
-  - technician assignment
-  - notifications
-- Returns a unified payload from `/water/run` used by all UI tabs:
-  - Dashboard
-  - Details
-  - Notifications
-  - History
+| Capability | Description |
+|------------|-------------|
+| **Live monitoring** | Four storage units (PW, WFI, Solvent, Nitrogen) and linked pumps/compressor |
+| **Demand forecasting** | 24-hour outlook per tank (Prophet) |
+| **Predictive maintenance** | Equipment risk from vibration, temperature, and ML (XGBoost) |
+| **Supervisor orchestration** | Alerts, tasks, technician routing, AI summaries |
+| **Mobile operations UI** | Dashboard, Details, Tasks, Alerts, History |
+
+**Business outcome:** Detect inventory or equipment problems early → forecast impact → generate work orders and technician assignments before production is disrupted.
 
 ---
 
-## 2) Final Architecture (Current)
+## Site Assets (BLD_001)
 
-Flow:
+| Storage | ID | Type | Linked equipment |
+|---------|-----|------|------------------|
+| Purified Water | T001 | PW | P001 |
+| WFI | T002 | WFI | P002 |
+| Solvent | T003 | SOLVENT | P003 |
+| Nitrogen | T004 | NITROGEN | C001 (compressor) |
 
-`Data Sources -> Asset Service -> API (/water/run) -> Orchestrator -> Supervisor -> Agents/Models -> Supervisor Decisions -> Execution Layer -> API Response -> Mobile UI`
-
-### Layer responsibilities
-
-- **API route** (`api/routes/reports.py`)
-  - Thin entrypoint
-  - Builds `system_state`
-  - Delegates orchestration
-
-- **Orchestrator** (`agents/orchestrator.py`)
-  - Coordinates flow
-  - Calls supervisor + execution
-  - Assembles final response
-  - Does not own side-effect logic
-
-- **Supervisor** (`agents/orchestrator.py`, `supervisor_*` functions)
-  - Central decision maker
-  - Decides which agents run based on data signals
-  - Produces:
-    - `alerts`
-    - `task_intents`
-    - `notification_intents`
-    - `technician_assignment`
-    - `ai_summary/ai_reasoning/ai_priority/ai_action`
-
-- **Agents**
-  - **Forecast Agent** (`agents/forecast_agent.py`) -> calls Prophet model
-  - **Maintenance + Routing Workflow** (`agents/langgraph_workflow.py`) -> maintenance model + technician routing
-
-- **Models**
-  - **Demand Forecasting:** Prophet (`models/demand_forecast/predict.py`)
-  - **Predictive Maintenance:** XGBoost (`models/predictive_maintenance/predict.py`)
-
-- **Execution Layer** (`execution_layer` in `agents/orchestrator.py`)
-  - Converts intents into side effects:
-    - creates tasks
-    - creates notifications
+Grid layout is fixed **T001 → T004** (top row, then bottom row). Equipment is shown in order **P001, P002, P003, C001**.
 
 ---
 
-## 3) Data Sources Used
+## Architecture
 
-All key CSVs in `data/samples`:
+```
+┌─────────────────┐     MQTT (~3s)      ┌──────────────────────────────┐
+│ IoT Simulator   │ ──────────────────► │ HiveMQ (homenet/*)           │
+│ simulator.py    │                     └──────────────┬───────────────┘
+└─────────────────┘                                    │
+                                                       ▼
+┌─────────────────┐     POST /water/run   ┌──────────────────────────────┐
+│ Expo Mobile App │ ◄──── every 10s ─────►│ FastAPI (api.main)           │
+│ water-app       │                       │  • MQTT consumer (embedded)  │
+└─────────────────┘                       │  • Asset / task / notify DB  │
+        │                                 └──────────────┬───────────────┘
+        │                                                │
+        │                                                ▼
+        │                                 ┌──────────────────────────────┐
+        │                                 │ Orchestrator + Supervisor    │
+        │                                 │  • Forecast agent (Prophet)  │
+        │                                 │  • Maintenance (XGBoost)     │
+        │                                 │  • LangGraph routing (LLM)   │
+        │                                 │  • Tasks + notifications     │
+        │                                 └──────────────────────────────┘
+        │
+        └── Dashboard · Details · Tasks · Alerts · History
+```
 
-- `water_tanks.csv`
-  - tank level/capacity/timestamp used for runtime tank state
-- `water_pumps.csv`
-  - pump telemetry used for runtime pump status and maintenance risk features
-- `water_consumption.csv`
-  - consumption history used for demand forecasting model pipeline
-- `technicians.csv`
-  - technician availability/skills/load used for routing assignments
+### Data flow (one poll cycle)
 
----
+1. **Simulator** publishes tank/pump telemetry to MQTT.
+2. **API consumer** (started with `uvicorn`) updates in-memory `latest_state`.
+3. **Mobile app** calls `POST /water/run` every ~10 seconds.
+4. **Orchestrator** runs forecast + maintenance models, supervisor decisions, task/notification creation.
+5. **UI** renders `multi_tank_insights`, `multi_forecasts`, `multi_maintenance`, `alerts`, `tasks`, `ai_summary`.
 
-## 4) API Contract (Used by UI)
-
-Main endpoint:
-
-- `POST /water/run?building_id=BLD_001&mode=latest&tank_mode=latest&pump_mode=latest`
-
-Response contains (stable structure expected by UI):
-
-- `tank_status`
-- `pump_status`
-- `forecast`
-- `maintenance`
-- `alerts`
-- `tasks`
-- `created_tasks`
-- `notifications`
-- `technician_assignment`
-- `langgraph`
-- `ai_summary`
-- `ai_reasoning`
-- `ai_priority`
-- `ai_action`
+> You do **not** need a separate `mqtt_consumer.py` process when using `api.main` — the consumer starts on API startup.
 
 ---
 
-## 5) Local Setup (Manager-Friendly)
+## Technology Stack
 
-These steps are for Windows PowerShell.
+| Layer | Technology |
+|-------|------------|
+| **API** | FastAPI, Uvicorn, SQLAlchemy |
+| **Messaging** | MQTT (Paho), HiveMQ public broker |
+| **Forecasting** | Prophet (`models/demand_forecast/`) |
+| **Predictive maintenance** | XGBoost (`models/predictive_maintenance/`) |
+| **Agents** | LangGraph workflow, OpenRouter LLM (optional) |
+| **Mobile** | Expo SDK 54, React Native, Expo Router |
+| **Data** | CSV samples + realtime append files under `data/` |
 
-### Prerequisites
+---
 
-- Python 3.10+
-- Node.js 18+
-- npm
-- Mobile device connected to same Wi-Fi as laptop
-- Expo Go app installed on phone (Android/iOS)
+## Prerequisites
 
-### Step A: Start Backend (Terminal 1)
+- **Python** 3.10+ (3.12 tested)
+- **Node.js** 18+ and npm
+- **Expo Go** on phone (same Wi‑Fi as dev PC)
+- Optional: **OpenRouter API key** for LLM-enhanced agent narratives
 
-From repo root:
+---
+
+## Quick Start (Windows PowerShell)
+
+### 1. Clone and install backend
 
 ```powershell
-cd d:\homenet-smart-residential
+cd D:\homenet-smart-residential
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+```
+
+### 2. Backend environment
+
+Copy the example env and edit as needed:
+
+```powershell
+copy .env.example .env
+```
+
+```env
+OPENROUTER_API_KEY=sk-or-...    # optional for LLM agents
+USE_LLM_AGENTS=true              # set false for ML-only demos
+```
+
+### 3. Terminal 1 — API (with embedded MQTT consumer)
+
+```powershell
+cd D:\homenet-smart-residential
+.\.venv\Scripts\Activate.ps1
 python -m uvicorn api.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-Quick health check:
+Health check:
 
 ```powershell
 curl http://127.0.0.1:8000/health
 ```
 
-Optional docs check:
+API docs: `http://127.0.0.1:8000/docs`
 
-- Open: `http://127.0.0.1:8000/docs`
-
-### Step B: Get Local IP
-
-In a new PowerShell terminal:
+### 4. Terminal 2 — Live telemetry simulator
 
 ```powershell
-ipconfig | findstr /R /C:"IPv4"
+cd D:\homenet-smart-residential
+.\.venv\Scripts\Activate.ps1
+python ingestion/simulator.py
 ```
 
-Pick your active Wi-Fi IPv4 (example: `192.168.1.23`).
+You should see `Tank updated` / `Pump updated` in the API terminal every few seconds.
 
-### Step C: Configure Frontend API Base URL
+### 5. Terminal 3 — Mobile app
 
-Update this file:
-
-- `water-app/services/api.ts`
-
-Set:
-
-```ts
-export const API_BASE_URL = "http://<YOUR_LOCAL_IP>:8000";
-```
-
-Example:
-
-```ts
-export const API_BASE_URL = "http://192.168.1.23:8000";
-```
-
-Note: UI tabs now consume this centralized constant. You do not need to edit each tab file separately.
-
-### Step D: Start Frontend (Terminal 2)
+Get your **Wi‑Fi** IPv4 (not WSL/Hyper‑V adapters):
 
 ```powershell
-cd d:\homenet-smart-residential\water-app
+ipconfig
+```
+
+Look under **Wireless LAN adapter Wi-Fi** (e.g. `192.168.0.100`).
+
+```powershell
+cd D:\homenet-smart-residential\water-app
+copy .env.example .env
+```
+
+Edit `water-app/.env`:
+
+```env
+EXPO_PUBLIC_API_URL=http://192.168.0.100:8000
+```
+
+Install and start Expo in **LAN** mode:
+
+```powershell
 npm install
-npx expo start
+$env:REACT_NATIVE_PACKAGER_HOSTNAME="192.168.0.100"
+npx expo start --lan -c
 ```
 
-### Step E: Run on Mobile
+Confirm Metro shows `exp://192.168.0.100:8081` — **not** `127.0.0.1`.
 
-1. Open **Expo Go** on phone
-2. Scan QR code shown in Terminal 2
-3. App loads with tabs:
-   - Dashboard
-   - Details
-   - Notifications
-   - History
+Scan the QR code with **Expo Go**.
+
+**Phone browser test (optional):** open `http://192.168.0.100:8000/docs` on the phone to verify API reachability.
 
 ---
 
-## 6) Run Workflow / Demo Flow
+## Mobile App Tabs
 
-1. Open Dashboard in latest mode
-2. Toggle tank/pump worst-case switches
-3. Verify:
-   - tank and pump states update
-   - alerts appear
-   - technician assignment appears
-   - details tab shows diagnostics + dispatch
-   - history shows created tasks
+| Tab | Purpose |
+|-----|---------|
+| **Dashboard** | Operations Hub — storage grid, equipment, predictive insights, operations accordion |
+| **Tasks** | Supervisor-generated work orders and technician assignments |
+| **Alerts** | Operational timeline from alerts and tasks |
+| **History** | Snapshot and task audit trail |
+| **Details** | Executive Site Intelligence — status summary, storage forecast, equipment diagnostics |
 
-Useful API checks:
+### Demo controls (Dashboard)
 
-```powershell
-curl -X POST "http://127.0.0.1:8000/water/run?building_id=BLD_001&mode=latest&tank_mode=latest&pump_mode=latest"
-curl -X POST "http://127.0.0.1:8000/water/run?building_id=BLD_001&mode=latest&tank_mode=worst&pump_mode=worst"
-curl "http://127.0.0.1:8000/tasks"
-curl "http://127.0.0.1:8000/notifications"
+| Toggle | Purpose |
+|--------|---------|
+| **Workflow demo** | Shows task assignment lifecycle (Created → Dispatch → In Progress → Completed) and expands Operations |
+| **Alert notifications** | Shows understandable popups for low storage / equipment risk with technician assignments (only when new issues appear) |
+
+---
+
+## Main API Endpoint
+
+```http
+POST /water/run?building_id=BLD_001&mode=latest&tank_mode=latest&pump_mode=latest
 ```
 
+Key response fields used by the mobile UI:
+
+| Field | Description |
+|-------|-------------|
+| `multi_tank_insights` | Per-tank level, state, type |
+| `multi_forecasts` | 24h demand, recommendation |
+| `multi_maintenance` | Per-pump risk, vibration, temperature, signals |
+| `multi_pump_insights` | Live pump telemetry |
+| `alerts` | Supervisor-generated alerts |
+| `tasks` / `created_tasks` | Work orders |
+| `technician_assignment` / `technician_assignments` | Routing |
+| `ai_summary` | Executive narrative |
+
+Other endpoints: `/health`, `/tasks`, `/forecast/BLD_001`, `/docs`.
+
 ---
 
-## 7) Key Technical Highlights Implemented
-
-- Cleaner multi-agent architecture with clearer layer boundaries
-- Intent-based execution separation (`task_intents`, `notification_intents`)
-- Data-driven technician routing via `technicians.csv` + `technician_service`
-- Stable `/water/run` contract preserved for UI
-- Forecast + maintenance outputs aligned across dashboard/details/history/notifications
-- Worst-case scenarios driven by rotating real CSV rows
-
----
-
-## 8) Project Structure (Relevant)
+## Project Structure
 
 ```text
 homenet-smart-residential/
-├── api/
-│   ├── main.py
-│   └── routes/reports.py
-├── agents/
-│   ├── orchestrator.py
-│   ├── langgraph_workflow.py
-│   ├── forecast_agent.py
-│   ├── maintenance_agent.py
-│   └── routing_agent.py
+├── api/                    # FastAPI app + routes
+├── agents/                 # Orchestrator, forecast, maintenance, LangGraph
 ├── models/
-│   ├── demand_forecast/
-│   │   ├── train.py
-│   │   └── predict.py
-│   └── predictive_maintenance/
-│       ├── train.py
-│       └── predict.py
-├── services/
-│   ├── asset_service.py
-│   ├── task_service.py
-│   ├── notification_service.py
-│   └── technician_service.py
-├── data/samples/
-│   ├── water_tanks.csv
-│   ├── water_pumps.csv
-│   ├── water_consumption.csv
-│   └── technicians.csv
-└── water-app/
-    ├── services/api.ts
-    └── app/(tabs)/
+│   ├── demand_forecast/    # Prophet train + predict
+│   └── predictive_maintenance/  # XGBoost train + predict
+├── services/               # Assets, tasks, notifications, technicians
+├── ingestion/
+│   ├── simulator.py        # MQTT telemetry publisher (run for live demo)
+│   └── mqtt_consumer.py    # Used by api.main (do not run separately)
+├── data/
+│   ├── samples/            # CSV seed data
+│   └── realtime/           # Append-only runtime CSVs
+├── water-app/              # Expo React Native mobile UI
+│   ├── app/(tabs)/         # Dashboard, Tasks, Alerts, History, Details
+│   ├── services/api.ts     # Supervisor client + UI helpers
+│   └── .env                # EXPO_PUBLIC_API_URL (not committed)
+├── docs/DEMO_RUNBOOK.md    # Short demo checklist
+├── requirements.txt
+└── .env                    # Backend secrets (not committed)
 ```
 
 ---
 
-## 9) Troubleshooting
+## Leadership Demo (5–8 min)
 
-### App cannot hit backend
-- Ensure backend is started with `--host 0.0.0.0`
-- Ensure phone and laptop are on same Wi-Fi
-- Recheck `API_BASE_URL` in `water-app/services/api.ts`
+1. **Dashboard** — live tank animation; open Storage and Equipment accordions.
+2. **Alert notifications** ON — show low Solvent/Nitrogen or equipment risk with assigned technician.
+3. **Workflow demo** ON — show operational response stages; scroll to **Operations**.
+4. **Details** — Site Status summary, per-tank forecast, equipment in P001→C001 order.
+5. **Tasks** — open work orders tied to assets and technicians.
 
-### Data not updating
-- Check `/water/run` in browser or curl
-- Confirm no firewall blocking port `8000`
-
-### No QR scan / Expo issue
-- Restart expo:
-  - stop terminal
-  - run `npx expo start` again
+See `docs/DEMO_RUNBOOK.md` for a condensed checklist.
 
 ---
 
-## 10) Future Expansion Readiness
+## Troubleshooting
 
-Current architecture is suitable for:
-- real-time IoT ingestion (replace CSV adapters with stream adapters)
-- multiple service providers (extend routing/provider adapters)
-- multi-asset expansion (water -> hvac/power) with same orchestration pattern
+| Problem | Fix |
+|---------|-----|
+| Expo QR → "Something went wrong" | Use `npx expo start --lan -c`; QR must show your Wi‑Fi IP, not `127.0.0.1` |
+| Wrong Metro IP (Hyper‑V) | Set `$env:REACT_NATIVE_PACKAGER_HOSTNAME="192.168.x.x"` before expo start |
+| App loads but 0% / no data | Update `water-app/.env` with correct Wi‑Fi IP; API must use `--host 0.0.0.0` |
+| Tanks frozen | Ensure **simulator** is running; restart API if no MQTT logs |
+| Phone can't reach API | Same Wi‑Fi; allow Python/Node through Windows Firewall (ports 8000, 8081) |
+| LLM errors on poll | Set `USE_LLM_AGENTS=false` in root `.env` for ML-only demo |
 
 ---
 
-## Authors
+## Optional Branding
 
-- Amogh D R
-- Vadde Vignesh
+Place a company logo at:
 
+`water-app/assets/images/pharmanet-logo.png`
+
+---
+
+## License & Attribution
+
+Proof-of-concept for pharmaceutical utility operations research and demonstration.
+
+**Author:** Amogh D R

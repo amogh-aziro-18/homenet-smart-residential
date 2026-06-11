@@ -8,6 +8,17 @@ from langchain_openai import ChatOpenAI
 # Load environment variables
 load_dotenv()
 
+
+def llm_enabled() -> bool:
+    """Set USE_LLM_AGENTS=false in .env for ML-only demos (no OpenRouter calls)."""
+    return os.getenv("USE_LLM_AGENTS", "true").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def get_llm(model="meta-llama/llama-3.1-70b-instruct", temperature=0):
     """
     Get configured OpenRouter LLM instance
@@ -21,6 +32,9 @@ def get_llm(model="meta-llama/llama-3.1-70b-instruct", temperature=0):
     """
     api_key = os.getenv("OPENROUTER_API_KEY")
     
+    if not llm_enabled():
+        raise ValueError("LLM agents disabled (USE_LLM_AGENTS=false)")
+
     if not api_key:
         raise ValueError("OPENROUTER_API_KEY not found in .env file")
     

@@ -108,6 +108,27 @@ export async function sendLowWaterAlert(tankId: string, level: number) {
 /**
  * Send predictive pump-failure alert with technician assignment.
  */
+/**
+ * Critical equipment telemetry (live vib/temp or PM CRITICAL).
+ */
+export async function sendCriticalEquipmentAlert(
+  pumpId: string,
+  vibration: number,
+  temperature: number,
+  technicianName: string
+) {
+  await sendNotification(
+    "Critical equipment alert",
+    `Equipment ${pumpId}: critical telemetry (vib ${vibration.toFixed(1)} mm/s, temp ${temperature.toFixed(1)}°C). ${technicianName} assigned.`,
+    {
+      type: "equipment_critical_alert",
+      pump_id: pumpId,
+      vibration: vibration.toString(),
+      temperature: temperature.toString(),
+    }
+  );
+}
+
 export async function sendPumpFailureRepairAlert(
   pumpId: string,
   technicianName: string,

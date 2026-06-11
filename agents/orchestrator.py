@@ -15,16 +15,21 @@ from agents.langgraph_workflow import run_langgraph_workflow
 from typing import List, Dict
 from agents.forecast_agent import run_forecast_agent
 from services.technician_service import get_available_pump_technicians
-from models.predictive_maintenance.predict import predict_failure_risk
+from models.predictive_maintenance.predict import (
+    predict_failure_risk,
+    live_telemetry_risk_score,
+    _score_to_risk_level,
+)
 from services.asset_service import (
     _float_or_none,
+    derive_level_state,
     format_pump_status_for_building,
     pump_insight_status,
     _pump_severity_sort_key,
 )
 
 CONFIG = {
-    "tank_low": 30,
+    "tank_low": 50,
     "tank_critical": 20,
     "vibration_high": 10,
     "temperature_high": 70,
@@ -37,6 +42,21 @@ _PUMP_ID_TO_MODEL = {
     "P002": "PUMP_BLD_001_02",
     "C001": "PUMP_BLD_002_01",
     "P003": "PUMP_BLD_002_02",
+}
+
+_PUMP_TO_TANK = {
+    "P001": "T001",
+    "P002": "T002",
+    "P003": "T003",
+    "C001": "T004",
+}
+
+_TANK_TYPE_LABEL = {
+    "PW": "Purified Water",
+    "WFI": "WFI",
+    "SOLVENT": "Solvent",
+    "NITROGEN": "Nitrogen",
+    "AIR": "Process Air",
 }
 
 _DEMO_LANGGRAPH_DISABLED: Dict[str, str] = {
@@ -114,34 +134,92 @@ def _normalize_maintenance_signals(
     return out
 
 
-def _cap_maintenance_from_live_telemetry(
+def _blend_maintenance_with_live(
     risk_level: str,
     risk_score: float | None,
     signals: List[Any],
     vib: float | None,
     temp: float | None,
-) -> tuple[str, float | None, List[Any]]:
-    """Downgrade CSV PM risk when live MQTT telemetry is within normal bands."""
-    if vib is None or temp is None:
-        return risk_level, risk_score, list(signals or [])
-
+    health: float | None = None,
+) -> tuple[str, float | None, str, str, List[Any]]:
+    """Blend ML/historical risk with live MQTT telemetry, favoring live sensor signal."""
+    model_level = str(risk_level or "LOW").upper()
+    model_score = float(risk_score) if risk_score is not None else 0.0
     out_signals = list(signals or [])
-    level = str(risk_level).upper()
-    score = risk_score
 
-    if vib < 6 and temp < 60:
-        level = "LOW"
-        out_signals = ["Operating within normal live conditions"]
-        if score is not None:
-            score = min(float(score), 0.3)
-        else:
-            score = 0.15
-    elif vib < 8 and temp < 65 and level in ("CRITICAL", "HIGH"):
-        level = "MEDIUM"
-        if score is not None:
-            score = min(float(score), 0.59)
+    if vib is None or temp is None:
+        return model_level, risk_score, model_level, "LOW", out_signals
 
-    return level, score, out_signals
+    live_score = live_telemetry_risk_score(vib, temp, health)
+    live_level = _score_to_risk_level(live_score)
+    # Prefer live telemetry while still retaining model baseline influence.
+    blended_score = min(1.0, live_score * 0.75 + model_score * 0.25)
+    blended_level = _score_to_risk_level(blended_score)
+
+    if live_score >= 0.3:
+        out_signals.append(
+            f"Live telemetry risk {live_score:.2f} ({live_level}); "
+            f"model baseline {model_score:.2f} ({model_level})"
+        )
+    elif not out_signals:
+        out_signals.append("Operating within normal live conditions")
+
+    return (
+        blended_level,
+        round(blended_score, 3),
+        model_level,
+        live_level,
+        out_signals,
+    )
+
+
+def _rotate_candidates(candidates: List[Dict[str, Any]], seed: int) -> List[Dict[str, Any]]:
+    if not candidates:
+        return []
+    start = seed % len(candidates)
+    return candidates[start:] + candidates[:start]
+
+
+def _build_multi_technician_assignments(
+    stressed_pumps: List[str],
+    *,
+    langgraph_result: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Assign one technician per stressed equipment where possible."""
+    if not stressed_pumps:
+        return []
+
+    candidates = get_available_pump_technicians()
+    if not candidates:
+        pick = _pick_technician_assignment(langgraph_result)
+        return [
+            {
+                "technician_id": str(pick.get("technician_id") or ""),
+                "technician_name": str(pick.get("technician_name") or "Assigned technician"),
+                "pump_id": str(pid),
+                "task_type": "Inspect Equipment",
+                "status": str(pick.get("status") or "assigned"),
+                "source": str(pick.get("source") or "fallback"),
+            }
+            for pid in stressed_pumps
+        ]
+
+    offset_seed = datetime.utcnow().hour * 60 + datetime.utcnow().minute
+    ordered = _rotate_candidates(candidates, offset_seed)
+    assignments: List[Dict[str, Any]] = []
+    for idx, pid in enumerate(stressed_pumps):
+        tech = ordered[idx % len(ordered)]
+        assignments.append(
+            {
+                "technician_id": str(tech.get("technician_id") or ""),
+                "technician_name": str(tech.get("name") or "Assigned technician"),
+                "pump_id": str(pid),
+                "task_type": "Inspect Equipment",
+                "status": "assigned",
+                "source": "technician_service",
+            }
+        )
+    return assignments
 
 
 def _apply_live_maintenance_risk(
@@ -169,7 +247,82 @@ def _apply_live_maintenance_risk(
                 merged = bump_risk(tier_base)
             break
 
-    return merged
+    return _cap_pump_risk_for_healthy_supply(merged, pump, tanks)
+
+
+def _cap_pump_risk_for_healthy_supply(
+    risk_level: str,
+    pump: Dict[str, Any],
+    tanks: List[Dict[str, Any]],
+) -> str:
+    """Keep pumps on healthy storage in LOW when live telemetry is nominal."""
+    pump_tank_id = pump.get("tank_id")
+    if not pump_tank_id:
+        return risk_level
+
+    tank_level = None
+    for tank in tanks:
+        if str(tank.get("tank_id")) == str(pump_tank_id):
+            tank_level = _float_or_none(tank.get("level_percentage"))
+            break
+
+    if tank_level is None or tank_level <= CONFIG["tank_low"]:
+        return risk_level
+
+    vib = _float_or_none(pump.get("vibration_mm_s")) or 0.0
+    temp = _float_or_none(pump.get("temperature_celsius")) or 0.0
+    health = _float_or_none(pump.get("health"))
+    live_status = str(pump.get("status") or "").lower()
+
+    if (
+        vib < 6.0
+        and temp < 58.0
+        and (health is None or health >= 0.85)
+        and live_status not in ("critical", "warning")
+    ):
+        return "LOW"
+
+    return risk_level
+
+
+def _site_technician_assignment(
+    *,
+    multi_tank_insights: List[Dict[str, Any]],
+    multi_maintenance: List[Dict[str, Any]],
+    langgraph_result: Dict[str, Any],
+    technician_assignments: List[Dict[str, Any]] | None = None,
+) -> Dict[str, Any] | None:
+    """Site dispatch summary for active storage/equipment alerts."""
+    stressed_tanks = [
+        str(t.get("tank_id"))
+        for t in multi_tank_insights
+        if str(t.get("level_state", "")).upper() in ("LOW", "CRITICAL")
+    ]
+    stressed_pumps = [
+        str(m.get("pump_id"))
+        for m in multi_maintenance
+        if str(m.get("risk_level", "LOW")).upper() in ("HIGH", "CRITICAL")
+    ]
+    if not stressed_tanks and not stressed_pumps:
+        return None
+
+    tech = (
+        (technician_assignments or [None])[0]
+        or _pick_technician_assignment(langgraph_result)
+    )
+    focus_pump = stressed_pumps[0] if stressed_pumps else None
+    return {
+        "technician_id": str(tech.get("technician_id") or ""),
+        "technician_name": str(tech.get("technician_name") or "Assigned technician"),
+        "task_type": "Site response",
+        "asset_id": focus_pump or (stressed_tanks[0] if stressed_tanks else ""),
+        "status": tech.get("status", "assigned"),
+        "source": tech.get("source"),
+        "scope": "site",
+        "affected_tanks": stressed_tanks,
+        "affected_pumps": stressed_pumps,
+        "technician_assignments": technician_assignments or [],
+    }
 
 
 # Site configuration
@@ -299,7 +452,12 @@ def _build_maintenance_output(
     }
 
 
-def _supervisor_agent_plan(system_state: Dict[str, Any], mode: str) -> Dict[str, Any]:
+def _supervisor_agent_plan(
+    system_state: Dict[str, Any],
+    mode: str,
+    pumps: List[Dict[str, Any]] | None = None,
+    tanks: List[Dict[str, Any]] | None = None,
+) -> Dict[str, Any]:
     """
     Supervisor decides which domain agents to trigger.
     """
@@ -316,33 +474,227 @@ def _supervisor_agent_plan(system_state: Dict[str, Any], mode: str) -> Dict[str,
         ]
     )
 
+    any_tank_low = tank_pct < CONFIG["tank_low"]
+    for t in tanks or []:
+        lvl = _float_or_none(t.get("level_percentage"))
+        if lvl is not None and lvl < CONFIG["tank_low"]:
+            any_tank_low = True
+            break
+
+    any_pump_stressed = False
+    for p in pumps or []:
+        vib = _float_or_none(p.get("vibration_mm_s"))
+        temp = _float_or_none(p.get("temperature_celsius"))
+        health = _float_or_none(p.get("health"))
+        if health is not None and health < 0.75:
+            any_pump_stressed = True
+        if _telemetry_risk_level(vib, temp):
+            any_pump_stressed = True
+
+    run_maintenance = abnormal_pump or any_tank_low or any_pump_stressed
+
     return {
-        # Forecast stays enabled for predictive behavior and UI continuity.
         "run_forecast_agent": True,
-        # Maintenance runs only from data-driven abnormal telemetry.
-        "run_maintenance_agent": abnormal_pump,
+        "run_maintenance_agent": run_maintenance,
         "abnormal_pump_detected": abnormal_pump,
-        "tank_low_or_worse": tank_pct < CONFIG["tank_low"],
+        "tank_low_or_worse": any_tank_low,
+    }
+
+
+def _pick_technician_assignment(langgraph_result: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve technician from LangGraph routing or technicians.csv (lowest load)."""
+    assignments = langgraph_result.get("routing_assignments", []) or []
+
+    if assignments and isinstance(assignments[0], dict):
+        a = assignments[0]
+        return {
+            "technician_id": str(a.get("technician_id") or ""),
+            "technician_name": str(
+                a.get("technician_name") or a.get("name") or "Assigned technician"
+            ),
+            "source": "langgraph",
+            "status": str(a.get("status") or "assigned"),
+        }
+
+    candidates = get_available_pump_technicians()
+    if candidates:
+        best = candidates[0]
+        return {
+            "technician_id": str(best.get("technician_id") or ""),
+            "technician_name": str(best.get("name") or "Assigned technician"),
+            "source": "technician_service",
+            "skills": best.get("skills") or [],
+            "current_load": best.get("current_load"),
+            "status": "assigned",
+        }
+
+    return {
+        "technician_id": "",
+        "technician_name": "Unassigned",
+        "source": "none",
+        "status": "pending",
     }
 
 
 def _pick_technician_name(langgraph_result: Dict[str, Any]) -> str:
-    assignments = langgraph_result.get("routing_assignments", []) or []
+    return str(_pick_technician_assignment(langgraph_result).get("technician_name", "Unassigned"))
 
-    # If LangGraph already assigned someone, use that
-    if assignments and isinstance(assignments[0], dict):
-        return assignments[0].get("technician_name") or "Technician A"
 
-    # Rotating fallback assignment from technician CSV
-    candidates = get_available_pump_technicians()
+def _forecast_predicted_level(tank_pct: float, demand_level: str, forecast_total: float | None) -> float:
+    """Simple 24h level projection for UI (predictive demo)."""
+    pct = float(tank_pct)
+    drain = 2.0
+    dl = str(demand_level or "LOW").upper()
+    if dl == "CRITICAL":
+        drain = 12.0
+    elif dl == "HIGH":
+        drain = 8.0
+    elif dl == "MEDIUM":
+        drain = 5.0
+    if forecast_total is not None:
+        drain += min(8.0, float(forecast_total) / 1200.0)
+    return round(max(0.0, min(100.0, pct - drain)), 1)
 
-    if candidates:
-        import time
 
-        idx = int(time.time() // 10) % len(candidates)
-        return str(candidates[idx].get("name", "Technician A"))
+def _pump_for_tank(multi_maintenance: List[Dict[str, Any]], tank_id: str) -> Dict[str, Any] | None:
+    tid = str(tank_id)
+    for pm in multi_maintenance:
+        if str(pm.get("tank_id")) == tid:
+            return pm
+    for pump_id, linked_tank in _PUMP_TO_TANK.items():
+        if linked_tank == tid:
+            for pm in multi_maintenance:
+                if str(pm.get("pump_id")) == pump_id:
+                    return pm
+    return None
 
-    return "Technician A"
+
+def _tank_brief_line(
+    *,
+    tank_id: str,
+    tank_type: str,
+    level: float,
+    level_state: str,
+    demand_level: str,
+    pump_risk: str,
+    linked_pump: str,
+) -> str:
+    label = _TANK_TYPE_LABEL.get(str(tank_type or "").upper(), tank_type or "Storage")
+    if level_state == "NORMAL":
+        return (
+            f"{tank_id} ({label}): {level:.1f}% — stable (above 50% operating band). "
+            f"24h demand forecast {demand_level}; no resupply required."
+        )
+    if level_state == "LOW":
+        return (
+            f"{tank_id} ({label}): {level:.1f}% (LOW). "
+            f"Demand {demand_level}; schedule resupply within ~12h to stay above critical band."
+        )
+    return (
+        f"{tank_id} ({label}): {level:.1f}% (CRITICAL). "
+        f"Demand {demand_level}; emergency resupply recommended — equipment {linked_pump} risk {pump_risk}."
+    )
+
+
+def build_ai_site_briefs(supervisor_out: Dict[str, Any]) -> tuple[str, List[Dict[str, Any]]]:
+    insights = supervisor_out.get("multi_tank_insights") or []
+    forecasts = {str(f.get("tank_id")): f for f in (supervisor_out.get("multi_forecasts") or [])}
+    maintenance = supervisor_out.get("multi_maintenance") or []
+
+    briefs: List[Dict[str, Any]] = []
+    stable = 0
+    attention = 0
+
+    for tank in insights:
+        tid = str(tank.get("tank_id") or "")
+        level = float(tank.get("level_percentage", 0.0))
+        state = str(tank.get("level_state") or derive_level_state(level))
+        ttype = str(tank.get("type") or "")
+        fc = forecasts.get(tid, {})
+        demand_level = str(fc.get("demand_level") or "LOW").upper()
+        pm = _pump_for_tank(maintenance, tid)
+        linked_pump = str(pm.get("pump_id")) if pm else "—"
+        if linked_pump == "—":
+            for pump_id, linked_tank in _PUMP_TO_TANK.items():
+                if linked_tank == tid:
+                    linked_pump = pump_id
+                    break
+        pump_risk = str(pm.get("risk_level") if pm else "LOW").upper()
+
+        if state == "NORMAL":
+            stable += 1
+        else:
+            attention += 1
+
+        line = _tank_brief_line(
+            tank_id=tid,
+            tank_type=ttype,
+            level=level,
+            level_state=state,
+            demand_level=demand_level,
+            pump_risk=pump_risk,
+            linked_pump=linked_pump,
+        )
+        briefs.append(
+            {
+                "tank_id": tid,
+                "type": ttype,
+                "level_percentage": level,
+                "level_state": state,
+                "demand_level": demand_level,
+                "linked_pump_id": linked_pump,
+                "pump_risk_level": pump_risk,
+                "line": line,
+            }
+        )
+
+    n = len(briefs)
+    if attention == 0:
+        site = f"Site BLD_001: all {n} storage units within normal bands; predictive checks show no urgent action."
+    else:
+        site = (
+            f"Site BLD_001: {stable} unit(s) stable, {attention} need attention — "
+            "review forecast-driven resupply and equipment inspection below."
+        )
+    return site, briefs
+
+
+def _overlay_worst_tank_insight(
+    multi_tank_insights: List[Dict[str, Any]],
+    scenario_tank_status: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Merge rotated CSV worst-case level into live insights for one tank."""
+    if not multi_tank_insights or not scenario_tank_status:
+        return multi_tank_insights
+
+    scenario_id = str(scenario_tank_status.get("tank_id") or "")
+    scenario_pct = float(scenario_tank_status.get("level_percentage", 0.0))
+    scenario_state = str(
+        scenario_tank_status.get("level_state") or derive_level_state(scenario_pct)
+    )
+    scenario_type = scenario_tank_status.get("type")
+
+    out = [dict(t) for t in multi_tank_insights]
+    target_idx = None
+    for i, row in enumerate(out):
+        if str(row.get("tank_id")) == scenario_id:
+            target_idx = i
+            break
+
+    if target_idx is None:
+        target_idx = min(
+            range(len(out)),
+            key=lambda i: float(out[i].get("level_percentage", 0.0)),
+        )
+
+    out[target_idx] = {
+        **out[target_idx],
+        "level_percentage": scenario_pct,
+        "level_state": scenario_state,
+        "type": scenario_type or out[target_idx].get("type"),
+        "scenario_overlay": True,
+    }
+    return out
 
 
 def _run_forecast_via_agent(building_id: str, tank_pct: float) -> Dict[str, Any]:
@@ -368,7 +720,9 @@ def _run_forecast_via_agent(building_id: str, tank_pct: float) -> Dict[str, Any]
         if tank_pct < CONFIG["tank_critical"]:
             recommendation = "Storage level critically low. Supply replenishment recommended ASAP despite demand forecast."
         elif tank_pct < CONFIG["tank_low"] and "refill" not in str(recommendation).lower():
-            recommendation = "Storage level is low. Turn ON the motor and schedule supply replenishment soon."
+            recommendation = (
+                "Storage level is low. Schedule supply replenishment soon based on demand forecast."
+            )
         return {
             "status": str(raw.get("status", "ok")),
             "asset_id": building_id,
@@ -421,7 +775,8 @@ def supervisor_decision(
     tank_pct = float(tank.get("level_percentage", 0.0))
     risk_level = str(maintenance.get("risk_level", "LOW")).upper()
     demand_level = str(forecast.get("demand_level", "LOW")).upper()
-    technician_name = _pick_technician_name(langgraph_result)
+    tech_pick = _pick_technician_assignment(langgraph_result)
+    technician_name = str(tech_pick.get("technician_name", "Unassigned"))
 
     tank_type_raw = tank.get("type")
     tank_type = str(tank_type_raw).strip().upper() if tank_type_raw is not None else ""
@@ -430,6 +785,7 @@ def supervisor_decision(
     task_intents: List[Dict[str, Any]] = []
     notification_intents: List[Dict[str, Any]] = []
     technician_assignment: Dict[str, Any] | None = None
+    technician_assignments: List[Dict[str, Any]] = []
 
     # 1) LOW / CRITICAL PROCESS FLUID
     tank_failed = tank_pct < CONFIG["tank_low"]
@@ -438,14 +794,14 @@ def supervisor_decision(
             "type": "CRITICAL" if tank_pct <= CONFIG["tank_critical"] else "WARNING",
             "asset": "TANK",
             "message": (
-                f"Storage level dropped to {tank_pct:.1f}%. "
-                "Please turn ON the motor to stabilize supply."
+                f"Storage {tank.get('tank_id', 'unit')} level predicted to stress supply at {tank_pct:.1f}%. "
+                "Schedule resupply to maintain process continuity."
             ),
             "details": {
                 "level_percentage": tank_pct,
                 "scenario": "tank_low_level",
             },
-            "action": "Turn on motor",
+            "action": "Schedule resupply",
         }
         alerts.append(tank_alert)
         notification_intents.append(
@@ -509,17 +865,25 @@ def supervisor_decision(
     low_flow = bool(signals.get("low_flow", False))
     pump_failed = high_vibration or high_temperature or risk_level in {"HIGH", "CRITICAL"}
     if pump_failed:
+        technician_assignments = _build_multi_technician_assignments(
+            [str(pump.get("pump_id") or "PUMP")],
+            langgraph_result=langgraph_result,
+        )
+        primary_tech = technician_assignments[0] if technician_assignments else tech_pick
         technician_assignment = {
-            "technician_name": technician_name,
-            "task_type": "Inspect Pump",
+            "technician_id": primary_tech.get("technician_id"),
+            "technician_name": primary_tech.get("technician_name") or technician_name,
+            "task_type": "Inspect Equipment",
             "asset_id": pump.get("pump_id"),
-            "status": "assigned",
+            "status": primary_tech.get("status", tech_pick.get("status", "assigned")),
+            "source": primary_tech.get("source", tech_pick.get("source")),
+            "skills": tech_pick.get("skills"),
         }
         pump_alert = {
             "type": "CRITICAL" if risk_level == "CRITICAL" else "WARNING",
             "asset": "PUMP",
             "message": (
-                f"Pump failure risk detected. Technician {technician_name} has been assigned.\n"
+                f"Pump failure risk detected. Technician {technician_assignment.get('technician_name')} has been assigned.\n"
                 f"Vibration: {float(telemetry.get('vibration_mm_s', 0.0)):.2f} mm/s, "
                 f"Temperature: {float(telemetry.get('temperature_celsius', 0.0)):.1f} degC, "
                 f"Pressure: {float(telemetry.get('pressure_psi', 0.0)):.1f} psi. "
@@ -531,10 +895,10 @@ def supervisor_decision(
                 "pressure": float(telemetry.get("pressure_psi", 0.0)),
                 "current": float(telemetry.get("current_amps", 0.0)),
                 "flow": float(telemetry.get("flow_rate_lpm", 0.0)),
-                "technician_name": technician_name,
+                "technician_name": technician_assignment.get("technician_name"),
                 "scenario": "pump_failure_risk",
             },
-            "action": f"Technician assigned ({technician_name})",
+            "action": f"Technician assigned ({technician_assignment.get('technician_name')})",
         }
         alerts.append(pump_alert)
         notification_intents.append(
@@ -595,15 +959,15 @@ def supervisor_decision(
             "type": "CRITICAL",
             "asset": "SYSTEM",
             "message": (
-                "Combined risk: tank is low and pump is under failure-risk inspection. "
-                "Please turn ON motor backup and ensure backup supply and maintain process continuity while pump repair is in progress."
+                "Combined risk: storage is low and pump is under failure-risk inspection. "
+                "Ensure backup supply and maintain process continuity while equipment repair is in progress."
             ),
             "details": {
                 "tank_level_percentage": tank_pct,
                 "pump_risk_level": risk_level,
                 "scenario": "combined_tank_and_pump_failure",
             },
-            "action": "Motor backup + maintenance workflow activated",
+            "action": "Backup supply + maintenance workflow activated",
         }
         alerts.append(system_alert)
         notification_intents.append(
@@ -640,7 +1004,7 @@ def supervisor_decision(
             ai_summary = "⚠️ Process air buffer low; verify header pressure and backup compressors."
         else:
             ai_summary = "⚠️ Critical process fluid level detected. Immediate supply replenishment recommended to avoid outage."
-        ai_reasoning = "Tank has dropped below 30% capacity. Pump failures and service outages are imminent at this critical threshold."
+        ai_reasoning = "Tank has dropped below the 50% normal operating band. Predictive models flag elevated outage risk if resupply is delayed."
         ai_priority = "CRITICAL"
         ai_action = "emergency_refill"
     elif risk_level in {"HIGH", "CRITICAL"}:
@@ -694,6 +1058,7 @@ def supervisor_decision(
         "task_intents": task_intents,
         "notification_intents": notification_intents,
         "technician_assignment": technician_assignment,
+        "technician_assignments": technician_assignments,
         "ai_summary": ai_summary,
         "ai_reasoning": ai_reasoning,
         "ai_priority": ai_priority,
@@ -718,19 +1083,39 @@ def supervisor_run(
     water_assets = assets.get("water", {}) if isinstance(assets, dict) else {}
     tanks = water_assets.get("tanks", []) or []
     pumps = water_assets.get("pumps", []) or []
-    
 
-    # Primary tank: lowest level among live MQTT tanks (latest path).
+    resolved_tank_mode = str(
+        system_state.get("view_modes", {}).get("tank") or mode
+    ).lower()
+    scenario_tank_status = system_state.get("tank_status", {}) or {}
+
+    # Primary tank: worst-case uses CSV scenario; latest uses lowest live MQTT level.
     if tanks:
-        primary_tank = min(tanks, key=lambda x: float(x.get("level_percentage", 0.0)))
-        tank_status = primary_tank
-        print(f"[ORCH] Primary tank selected: {primary_tank}")
+        if resolved_tank_mode == "worst" and scenario_tank_status.get("tank_id"):
+            tank_status = {
+                **min(
+                    tanks,
+                    key=lambda x: float(x.get("level_percentage", 0.0)),
+                ),
+                **scenario_tank_status,
+            }
+            print(f"[ORCH] Primary tank (worst scenario): {tank_status.get('tank_id')}")
+        else:
+            primary_tank = min(
+                tanks, key=lambda x: float(x.get("level_percentage", 0.0))
+            )
+            tank_status = primary_tank
+            print(f"[ORCH] Primary tank selected: {primary_tank}")
 
     # Primary pump: worst live telemetry when pump_mode is latest; worst mode keeps CSV pump_status.
     resolved_pump_mode = str(
         system_state.get("view_modes", {}).get("pump") or mode
     ).lower()
     if pumps and resolved_pump_mode == "latest":
+        primary_pump_row = min(pumps, key=_pump_severity_sort_key)
+        pump_status = format_pump_status_for_building(building_id, primary_pump_row)
+        print(f"[ORCH] Primary pump selected (nominal): {primary_pump_row.get('pump_id')}")
+    elif pumps and resolved_pump_mode == "worst":
         primary_pump_row = max(pumps, key=_pump_severity_sort_key)
         pump_status = format_pump_status_for_building(building_id, primary_pump_row)
         print(f"[ORCH] Primary pump selected (worst telemetry): {primary_pump_row.get('pump_id')}")
@@ -738,19 +1123,18 @@ def supervisor_run(
     multi_tank_insights: List[Dict[str, Any]] = []
     for tank in tanks:
         level = float(tank.get("level_percentage", 0.0))
-        if level <= 30:
-            level_state = "CRITICAL"
-        elif level <= 50:
-            level_state = "LOW"
-        else:
-            level_state = "NORMAL"
         multi_tank_insights.append(
             {
                 "tank_id": tank.get("tank_id"),
                 "level_percentage": level,
-                "level_state": level_state,
+                "level_state": derive_level_state(level),
                 "type": tank.get("type"),
             }
+        )
+
+    if resolved_tank_mode == "worst" and scenario_tank_status.get("level_percentage") is not None:
+        multi_tank_insights = _overlay_worst_tank_insight(
+            multi_tank_insights, scenario_tank_status
         )
 
     multi_forecasts: List[Dict[str, Any]] = []
@@ -777,6 +1161,8 @@ def supervisor_run(
     agent_plan = _supervisor_agent_plan(
         {"tank_status": tank_status, "pump_status": pump_status},
         mode,
+        pumps=pumps,
+        tanks=tanks,
     )
 
     if agent_plan["run_forecast_agent"]:
@@ -807,23 +1193,44 @@ def supervisor_run(
                 print("MULTI FORECAST ERROR:", e)
                 result = {}
 
+            demand_level = str(result.get("demand_level", "LOW")).upper()
+            forecast_total = result.get("forecast_total")
             multi_forecasts.append(
                 {
                     "tank_id": tank_id,
-                    "forecast_total": result.get("forecast_total"),
-                    "demand_level": result.get("demand_level"),
+                    "forecast_total": forecast_total,
+                    "demand_level": demand_level,
                     "recommendation": result.get("recommendation", "Forecast generated"),
                     "status": result.get("status", "ok"),
+                    "horizon_hours": result.get("horizon_hours", 24),
+                    "predicted_level": _forecast_predicted_level(
+                        each_tank_pct, demand_level, forecast_total
+                    ),
+                    "trend": (
+                        "declining"
+                        if demand_level in {"HIGH", "CRITICAL"}
+                        else "stable"
+                    ),
                 }
             )
 
     pump_id = pump_status.get("pump_id") or f"PUMP_{building_id}_01"
-    if agent_plan["run_maintenance_agent"] and _is_pump_id_mapped(str(pump_id)):
-        langgraph_result = _get_langgraph_analysis(pump_id=pump_id, tank_pct=tank_pct)
-        if str(langgraph_result.get("status", "")).lower() in {"skipped", "error"}:
+    langgraph_pump_id = (
+        _map_pump_id_to_model_id(str(pump_id))
+        if _is_pump_id_mapped(str(pump_id))
+        else str(pump_id)
+    )
+    if agent_plan["run_maintenance_agent"]:
+        langgraph_result = _get_langgraph_analysis(
+            pump_id=langgraph_pump_id, tank_pct=tank_pct
+        )
+        if str(langgraph_result.get("status", "")).lower() == "skipped":
             langgraph_result = dict(_DEMO_LANGGRAPH_DISABLED)
     else:
-        langgraph_result = dict(_DEMO_LANGGRAPH_DISABLED)
+        langgraph_result = {
+            "status": "skipped",
+            "reason": "Maintenance workflow not triggered by supervisor plan",
+        }
 
     maintenance_result = _build_maintenance_output(pump_status, langgraph_result)
 
@@ -851,19 +1258,46 @@ def supervisor_run(
         health_score = pump.get("health")
 
         try:
-            result = predict_failure_risk(asset_id=model_pump_id)
+            live_metrics = None
+            if vib is not None and temp is not None:
+                live_metrics = {
+                    "vibration_mm_s": vib,
+                    "temperature_celsius": temp,
+                    "current_amps": pump.get("current_amps"),
+                    "flow_rate_lpm": pump.get("flow_rate_lpm"),
+                    "pressure_psi": pump.get("pressure_psi"),
+                    "health": health_score,
+                    "status": pump.get("status"),
+                }
+            result = predict_failure_risk(
+                asset_id=model_pump_id,
+                live_metrics=live_metrics,
+            )
             risk_level = _apply_live_maintenance_risk(
                 risk_level=str(result.get("risk_level", "UNKNOWN")).upper(),
                 pump=pump,
                 tanks=tanks,
             )
             risk_score = result.get("risk_score")
-            risk_level, risk_score, pm_signals = _cap_maintenance_from_live_telemetry(
+            model_risk_level = str(result.get("risk_level", risk_level)).upper()
+            (
+                risk_level,
+                risk_score,
+                model_risk_level,
+                live_risk_level,
+                pm_signals,
+            ) = _blend_maintenance_with_live(
                 risk_level,
                 risk_score,
                 result.get("signals", []),
                 vib,
                 temp,
+                health_score,
+            )
+            risk_level = _apply_live_maintenance_risk(
+                risk_level=risk_level,
+                pump=pump,
+                tanks=tanks,
             )
             signals = _normalize_maintenance_signals(
                 pm_signals,
@@ -872,12 +1306,17 @@ def supervisor_run(
                 temp,
             )
 
+            risk_level = _cap_pump_risk_for_healthy_supply(risk_level, pump, tanks)
+
             multi_maintenance.append(
                 {
                     "pump_id": pump_id,
                     "model_pump_id": model_pump_id,
                     "risk_score": risk_score,
                     "risk_level": risk_level,
+                    "model_risk_level": model_risk_level,
+                    "live_risk_level": live_risk_level,
+                    "data_source": result.get("data_source"),
                     "signals": signals,
                     "status": "ok",
                     "health_score": health_score,
@@ -896,14 +1335,22 @@ def supervisor_run(
                 tanks=tanks,
             )
             risk_score = None
-            risk_level, risk_score, pm_signals = _cap_maintenance_from_live_telemetry(
+            (
+                risk_level,
+                risk_score,
+                model_risk_level,
+                live_risk_level,
+                pm_signals,
+            ) = _blend_maintenance_with_live(
                 risk_level,
                 risk_score,
                 [],
                 vib,
                 temp,
+                health_score,
             )
             signals = _normalize_maintenance_signals(pm_signals, risk_level, vib, temp)
+            risk_level = _cap_pump_risk_for_healthy_supply(risk_level, pump, tanks)
 
             multi_maintenance.append(
                 {
@@ -911,6 +1358,8 @@ def supervisor_run(
                     "model_pump_id": model_pump_id,
                     "risk_score": risk_score,
                     "risk_level": risk_level,
+                    "model_risk_level": model_risk_level,
+                    "live_risk_level": live_risk_level,
                     "signals": signals,
                     "status": "failed",
                     "health_score": health_score,
@@ -919,6 +1368,39 @@ def supervisor_run(
                     "tank_id": pump_tank_id,
                 }
             )
+
+    stressed_pump_ids = [
+        str(m.get("pump_id"))
+        for m in multi_maintenance
+        if str(m.get("risk_level", "LOW")).upper() in {"HIGH", "CRITICAL"}
+    ]
+    technician_assignments = _build_multi_technician_assignments(
+        stressed_pump_ids,
+        langgraph_result=langgraph_result,
+    )
+    if technician_assignments:
+        decision["technician_assignments"] = technician_assignments
+        if not decision.get("technician_assignment"):
+            first = technician_assignments[0]
+            decision["technician_assignment"] = {
+                "technician_id": first.get("technician_id"),
+                "technician_name": first.get("technician_name"),
+                "task_type": first.get("task_type"),
+                "asset_id": first.get("pump_id"),
+                "status": first.get("status", "assigned"),
+                "source": first.get("source", "technician_service"),
+            }
+
+    site_dispatch = _site_technician_assignment(
+        multi_tank_insights=multi_tank_insights,
+        multi_maintenance=multi_maintenance,
+        langgraph_result=langgraph_result,
+        technician_assignments=decision.get("technician_assignments"),
+    )
+    if site_dispatch:
+        decision["technician_assignment"] = site_dispatch
+    elif not decision.get("technician_assignment"):
+        decision["technician_assignment"] = None
 
     return {
         "tank_pct": tank_pct,
@@ -931,6 +1413,7 @@ def supervisor_run(
         "task_intents": decision["task_intents"],
         "notification_intents": decision["notification_intents"],
         "technician_assignment": decision["technician_assignment"],
+        "technician_assignments": decision.get("technician_assignments", []),
         "ai_summary": decision["ai_summary"],
         "ai_reasoning": decision["ai_reasoning"],
         "ai_priority": decision["ai_priority"],
@@ -939,6 +1422,34 @@ def supervisor_run(
         "multi_pump_insights": multi_pump_insights,
         "multi_forecasts": multi_forecasts,
         "multi_maintenance": multi_maintenance,
+        "agent_plan": agent_plan,
+    }
+
+
+def _build_agents_status(
+    agent_plan: Dict[str, Any],
+    forecast_result: Dict[str, Any],
+    langgraph_result: Dict[str, Any],
+) -> Dict[str, Any]:
+    lg_status = str(langgraph_result.get("status", "skipped")).lower()
+    forecast_ok = str(forecast_result.get("status", "ok")).lower() not in {
+        "error",
+        "skipped",
+    }
+    maintenance_ran = bool(agent_plan.get("run_maintenance_agent"))
+    return {
+        "forecast": "active" if agent_plan.get("run_forecast_agent") and forecast_ok else "standby",
+        "maintenance_workflow": (
+            "active"
+            if maintenance_ran and lg_status == "real"
+            else "error"
+            if maintenance_ran and lg_status == "error"
+            else "standby"
+            if not maintenance_ran
+            else lg_status
+        ),
+        "langgraph_status": lg_status,
+        "routing_available": bool(langgraph_result.get("routing_assignments")),
     }
 
 
@@ -977,13 +1488,7 @@ def _sync_system_state_tank(
         merged["current_level_liters"] = round(float(level_pct) / 100.0 * capacity, 2)
 
     if merged.get("level_state") is None and level_pct is not None:
-        pct = float(level_pct)
-        if pct <= CONFIG["tank_critical"]:
-            merged["level_state"] = "CRITICAL"
-        elif pct <= CONFIG["tank_low"]:
-            merged["level_state"] = "LOW"
-        else:
-            merged["level_state"] = "NORMAL"
+        merged["level_state"] = derive_level_state(float(level_pct))
 
     water["tank"] = merged
     system_state["tank_status"] = merged
@@ -1092,8 +1597,17 @@ def run_water_orchestration(
     forecast_result = supervisor_out["forecast_result"]
     maintenance_result = supervisor_out["maintenance_result"]
     langgraph_result = supervisor_out["langgraph_result"]
-    if str(langgraph_result.get("status", "")).lower() in {"skipped", "error"}:
+    if str(langgraph_result.get("status", "")).lower() == "skipped":
         langgraph_result = dict(_DEMO_LANGGRAPH_DISABLED)
+
+    agent_plan = supervisor_out.get("agent_plan") or {}
+    agents_status = _build_agents_status(
+        agent_plan, forecast_result, langgraph_result
+    )
+    site_live_status = system_state.get("site_live_status") or {
+        "status": "unknown",
+        "message": "Unknown",
+    }
 
     alerts = supervisor_out["alerts"]
     created_tasks = exec_out["created_tasks"]
@@ -1104,6 +1618,9 @@ def run_water_orchestration(
     ai_priority = supervisor_out["ai_priority"]
     ai_action = supervisor_out["ai_action"]
     technician_assignment = supervisor_out.get("technician_assignment")
+    technician_assignments = supervisor_out.get("technician_assignments", [])
+
+    ai_site_summary, ai_tank_briefs = build_ai_site_briefs(supervisor_out)
 
     WATER_STATE.building_id = building_id
     WATER_STATE.level_percentage = tank_pct
@@ -1132,11 +1649,16 @@ def run_water_orchestration(
         "ai_action": ai_action,
         "langgraph": langgraph_result,
         "technician_assignment": technician_assignment,
+        "technician_assignments": technician_assignments,
 
         "multi_tank_insights": supervisor_out.get("multi_tank_insights", []),
         "multi_pump_insights": supervisor_out.get("multi_pump_insights", []),
         "multi_forecasts": supervisor_out.get("multi_forecasts", []),
         "multi_maintenance": supervisor_out.get("multi_maintenance", []),
+        "ai_site_summary": ai_site_summary,
+        "ai_tank_briefs": ai_tank_briefs,
+        "site_live_status": site_live_status,
+        "agents_status": agents_status,
     }
 
 

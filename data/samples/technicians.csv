@@ -1,5 +1,13 @@
-technician_id,name,skills,available,current_load,max_capacity
-TECH_001,Brad Pitt,"pumps,electrical,plumbing",true,2,5
-TECH_002,Tom Cruise,"pumps,mechanical,sensors",true,1,5
-TECH_003,Leo DiCaprio,"plumbing,general",false,5,5
-TECH_004,Cilian Murphy,"electrical,sensors,diagnostics",true,0,5
+technician_id,name,skills,available,current_load,max_capacity
+TECH_001,Brad Pitt,"pumps,electrical,plumbing",true,1,5
+TECH_002,Leonardo DiCaprio,"pumps,mechanical,sensors",true,2,5
+TECH_003,Chris Hemsworth,"pumps,electrical,diagnostics",true,0,5
+TECH_004,Ryan Gosling,"sterile utilities,wfi,pumps",true,1,5
+TECH_005,Tom Hanks,"pumps,sensors,plc",true,3,5
+TECH_006,Denzel Washington,"pumps,mechanical,hvac",true,2,5
+TECH_007,George Clooney,"electrical,sensors,diagnostics",true,0,5
+TECH_008,Matthew McConaughey,"pumps,sterile utilities,wfi",true,1,5
+TECH_009,Harrison Ford,"pumps,plumbing,general",true,4,5
+TECH_010,Robert Downey Jr.,"mechanical,pumps,sensors",false,5,5
+TECH_011,Will Smith,"pumps,electrical,sterile utilities",true,2,5
+TECH_012,Christian Bale,"pumps,mechanical,plumbing",true,1,5

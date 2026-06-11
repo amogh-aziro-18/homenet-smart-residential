@@ -11,8 +11,15 @@ models_path = os.path.join(parent_dir, "models", "predictive_maintenance")
 sys.path.insert(0, models_path)
 
 from models.predictive_maintenance.predict import predict_failure_risk
+
+_PUMP_ID_TO_MODEL = {
+    "P001": "PUMP_BLD_001_01",
+    "P002": "PUMP_BLD_001_02",
+    "C001": "PUMP_BLD_002_01",
+    "P003": "PUMP_BLD_002_02",
+}
 from agents.state import AgentState
-from agents.llm_config import get_llm
+from agents.llm_config import get_llm, llm_enabled
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
 
@@ -37,7 +44,8 @@ def maintenance_agent_node(state: AgentState) -> AgentState:
     }
 
     try:
-        prediction = predict_failure_risk(pump_id, horizon_hours=48)
+        model_id = _PUMP_ID_TO_MODEL.get(pump_id, pump_id)
+        prediction = predict_failure_risk(model_id, horizon_hours=48)
         
         # If model isn't trained, use intelligent fallback based on tank level from state
         if prediction.get("risk_level") == "UNKNOWN":
@@ -77,6 +85,17 @@ def maintenance_agent_node(state: AgentState) -> AgentState:
             "failure_signals": prediction["signals"],
             "current_metrics": prediction["current_metrics"],
         })
+
+        if not llm_enabled():
+            updates.update({
+                "action_required": prediction["risk_level"] in ("HIGH", "CRITICAL"),
+                "action_type": "enhanced_monitoring"
+                if prediction["risk_level"] == "MEDIUM"
+                else "urgent_inspection",
+                "priority": prediction["risk_level"],
+                "reasoning": "; ".join(prediction.get("signals", [])[:2]),
+            })
+            return _merge_state(state, updates)
 
         llm = get_llm()
 

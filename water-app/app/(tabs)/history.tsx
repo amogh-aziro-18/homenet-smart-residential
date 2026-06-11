@@ -1,549 +1,365 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   View,
   Text,
   StyleSheet,
   ScrollView,
   ActivityIndicator,
-  FlatList,
-  Dimensions,
+  RefreshControl,
 } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
-import { useMode } from "../context/ModeContext";
-import { API_BASE_URL } from "../../services/api";
+import {
+  formatPumpTankLabel,
+  formatPumpRowSummary,
+  getTankSnapshotRows,
+  getTasksHistory,
+  summarizeStorageStates,
+  sortMaintenanceByRisk,
+  getSortedTankInsights,
+} from "../../services/api";
+import { useSupervisorData } from "../context/SupervisorDataContext";
+type TaskRow = {
+  task_id?: string;
+  title?: string;
+  description?: string;
+  priority?: string;
+  status?: string;
+  asset_id?: string;
+  sla_hours?: number;
+  created_at?: string;
+};
+
+const PRIORITY_COLORS: Record<string, string> = {
+  CRITICAL: "#ef4444",
+  HIGH: "#f59e0b",
+  MEDIUM: "#eab308",
+  LOW: "#22c55e",
+};
+
+function taskTimeLabel(value?: string): string {
+  if (!value) return "Just now";
+  const dt = new Date(value);
+  if (Number.isNaN(dt.getTime())) return "Just now";
+  return dt.toLocaleString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function toPharmaCopy(value: string): string {
+  return value
+    .replace(/Inspect Pump/gi, "Inspect Equipment")
+    .replace(/Schedule tanker refill/gi, "Schedule Material Refill");
+}
+
+function dedupeTasks(list: TaskRow[]): TaskRow[] {
+  const seen = new Set<string>();
+  return list.filter((t) => {
+    const id = String(t?.task_id || "");
+    if (!id || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
+function statusTone(status?: string): string {
+  const s = String(status || "").toUpperCase();
+  return s === "OPEN" ? "#ef4444" : "#22c55e";
+}
 
 export default function History() {
-  const { tankViewMode, pumpViewMode } = useMode();
-  const [tasks, setTasks] = useState<any[]>([]);
-  const [createdTasks, setCreatedTasks] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { data: snapshot, loading: supervisorLoading, refresh, lastFetchedAt } =
+    useSupervisorData();
 
-  const loadData = async () => {
-    setLoading(true);
+  const [persistedTasks, setPersistedTasks] = useState<TaskRow[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [tasksLoading, setTasksLoading] = useState(true);
+
+  const loadPersistedTasks = useCallback(async () => {
     try {
-      console.log("📋 History: Loading task history from BLD_001...");
-      
-      // Fetch ALL tasks for this building to show complete history
-      const taskRes = await fetch(`${API_BASE_URL}/tasks?building_id=BLD_001&limit=100`);
-      const taskData = await taskRes.json();
-      console.log("📋 Tasks loaded:", taskData?.length || 0, "tasks");
-      setTasks(Array.isArray(taskData) ? taskData : []);
-
-      // Fetch water data to get tasks created in worst case
-      const waterRes = await fetch(
-        `${API_BASE_URL}/water/run?building_id=BLD_001&mode=latest&tank_mode=${tankViewMode}&pump_mode=${pumpViewMode}`,
-        { method: "POST" }
-      );
-      const waterData = await waterRes.json();
-      
-      // Add worst case created tasks to the list
-      if (waterData?.created_tasks && waterData.created_tasks.length > 0) {
-        console.log("📋 Worst case created tasks:", waterData.created_tasks);
-        setCreatedTasks(waterData.created_tasks);
-      }
-
-      console.log("✅ History loaded successfully");
+      const taskData = await getTasksHistory(100);
+      setPersistedTasks(Array.isArray(taskData) ? taskData : []);
     } catch (e) {
-      console.error("❌ Failed to load history data:", e);
+      console.error("Failed to load task history:", e);
+      setPersistedTasks([]);
     } finally {
-      setLoading(false);
+      setTasksLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    loadData();
-  }, [tankViewMode, pumpViewMode]);
+    loadPersistedTasks();
+  }, [loadPersistedTasks, lastFetchedAt]);
 
-  const formatTaskTime = (createdAt: string | null) => {
-    if (!createdAt) return "Just now";
-    try {
-      // Parse ISO format or standard date string
-      const date = new Date(createdAt);
-      
-      // Check if date is valid
-      if (isNaN(date.getTime())) {
-        return "Just now";
-      }
-      
-      // Convert to local time
-      const hours = String(date.getHours()).padStart(2, "0");
-      const minutes = String(date.getMinutes()).padStart(2, "0");
-      return `${hours}:${minutes}`;
-    } catch (e) {
-      console.error("Error formatting time:", e);
-      return "Just now";
-    }
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await refresh();
+    await loadPersistedTasks();
+    setRefreshing(false);
   };
 
-  const pharmaText = (value: string) =>
-    value
-      .replace(/Inspect Pump/gi, "Inspect Equipment")
-      .replace(/Schedule tanker refill/gi, "Schedule Material Refill");
+  const loading = supervisorLoading && !snapshot;
+  const sortedInsightTanks = snapshot ? getSortedTankInsights(snapshot) : [];
+  const tankRows = snapshot
+    ? getTankSnapshotRows({ ...snapshot, multi_tank_insights: sortedInsightTanks })
+    : [];
+  const pumpRows = snapshot?.multi_pump_insights || [];
+  const maintenanceRows = snapshot ? sortMaintenanceByRisk(snapshot.multi_maintenance || []) : [];
+  const storageSummary = snapshot
+    ? summarizeStorageStates(snapshot.multi_tank_insights || [])
+    : "Awaiting data";
 
-  const renderTaskItem = ({ item }: { item: any }) => {
-    const isCritical = item.priority === "CRITICAL";
-    const isHigh = item.priority === "HIGH";
+  const currentRunTasks = useMemo(
+    () =>
+      dedupeTasks([
+        ...(snapshot?.created_tasks || []),
+        ...(snapshot?.tasks || []),
+      ]),
+    [snapshot]
+  );
 
-    // Use the task's actual created_at time
-    const taskTime = formatTaskTime(item.created_at);
-    
-    // Status emoji
-    const statusEmoji = item.status === "OPEN" ? "🔴" : "✅";
+  const runIds = new Set(currentRunTasks.map((t) => String(t.task_id)));
+  const historicalTasks = persistedTasks.filter(
+    (t) => t?.task_id && !runIds.has(String(t.task_id))
+  );
+
+  if (loading) {
+    return (
+      <LinearGradient colors={["#0ea5e9", "#e0f2fe"]} style={styles.loadingWrap}>
+        <ActivityIndicator size="large" color="#ffffff" />
+        <Text style={styles.loadingText}>Loading operations history...</Text>
+      </LinearGradient>
+    );
+  }
+
+  const renderTaskCard = (task: TaskRow) => {
+    const priority = String(task.priority || "LOW").toUpperCase();
+    const priorityColor = PRIORITY_COLORS[priority] || PRIORITY_COLORS.LOW;
+    const status = String(task.status || "OPEN").toUpperCase();
 
     return (
-      <View style={[styles.taskCard, getPriorityColor(item.priority)]}>
-        {/* Header: Time + Title + Priority */}
-        <View style={styles.taskHeader}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.taskTime}>⏰ Created: {taskTime}</Text>
-            <Text style={styles.taskTitle}>{pharmaText(String(item.title || ""))}</Text>
-          </View>
-          <View
-            style={[
-              styles.priorityBadge,
-              item.priority === "CRITICAL" && { backgroundColor: "#ef4444" },
-              item.priority === "HIGH" && { backgroundColor: "#f59e0b" },
-              item.priority === "MEDIUM" && { backgroundColor: "#eab308" },
-              item.priority === "LOW" && { backgroundColor: "#22c55e" },
-            ]}
-          >
-            <Text style={styles.priorityText}>{item.priority[0]}</Text>
+      <View
+        key={String(task.task_id || `${task.title}-${task.created_at}`)}
+        style={[styles.taskCard, { borderLeftColor: priorityColor }]}
+      >
+        <View style={styles.taskTop}>
+          <Text style={styles.taskTitle}>{toPharmaCopy(String(task.title || "Task"))}</Text>
+          <View style={[styles.priorityPill, { backgroundColor: priorityColor }]}>
+            <Text style={styles.priorityPillText}>{priority}</Text>
           </View>
         </View>
-
-        {/* Description */}
-        <Text style={styles.taskDesc}>{pharmaText(String(item.description || ""))}</Text>
-
-        {/* Assignment/dispatch status - data-driven from task status */}
-        {(isCritical || isHigh) && (
-          <View style={styles.assignmentSection}>
-            <Text style={styles.sectionTitle}>📋 Assignment Details</Text>
-            <View style={styles.assignmentRow}>
-              <Text style={styles.assignmentLabel}>📍 Status</Text>
-              <Text style={[styles.assignmentValue, { color: "#ef4444", fontWeight: "700" }]}>
-                {item.status === "OPEN" ? "🚀 IN DISPATCH" : "✅ COMPLETED"}
-              </Text>
-            </View>
-          </View>
-        )}
-
-        {/* Footer: Asset + SLA + Status */}
-        <View style={styles.taskFooterContainer}>
-          <View style={styles.footerItemBox}>
-            <Text style={styles.footerLabel}>Asset</Text>
-            <Text style={styles.footerValue}>{item.asset_id}</Text>
-          </View>
-          <View style={styles.footerItemBox}>
-            <Text style={styles.footerLabel}>SLA</Text>
-            <Text style={styles.footerValue}>{item.sla_hours}h</Text>
-          </View>
-          <View style={styles.footerItemBox}>
-            <Text style={styles.footerLabel}>Status</Text>
-            <Text style={[styles.footerValue, item.status === "OPEN" ? { color: "#ef4444" } : { color: "#22c55e" }]}>
-              {statusEmoji} {item.status}
-            </Text>
-          </View>
+        <Text style={styles.taskDesc}>
+          {toPharmaCopy(String(task.description || "No description provided."))}
+        </Text>
+        <View style={styles.taskMetaRow}>
+          <Text style={styles.taskMeta}>Asset: {task.asset_id || "—"}</Text>
+          <Text style={styles.taskMeta}>SLA: {task.sla_hours ?? "—"}h</Text>
+          <Text style={[styles.taskMeta, { color: statusTone(status), fontWeight: "700" }]}>
+            {status}
+          </Text>
+          <Text style={styles.taskMeta}>{taskTimeLabel(task.created_at)}</Text>
         </View>
       </View>
     );
   };
 
-  const getPriorityColor = (priority: string) => {
-    if (priority === "CRITICAL") return { borderLeftColor: "#ef4444" };
-    if (priority === "HIGH") return { borderLeftColor: "#f59e0b" };
-    if (priority === "MEDIUM") return { borderLeftColor: "#eab308" };
-    return { borderLeftColor: "#22c55e" };
-  };
-
-  const allTasks = [...tasks, ...createdTasks]; // Combine both lists
-
-  if (loading) {
-    return (
-      <LinearGradient colors={["#0ea5e9", "#e0f2fe"]} style={{ flex: 1 }}>
-        <View style={styles.center}>
-          <ActivityIndicator size="large" color="white" />
-          <Text style={styles.loadingText}>Loading dashboard...</Text>
-        </View>
-      </LinearGradient>
-    );
-  }
-
   return (
-    <LinearGradient colors={["#0ea5e9", "#e0f2fe"]} style={{ flex: 1 }}>
+    <LinearGradient colors={["#0369a1", "#e0f2fe"]} style={{ flex: 1 }}>
       <ScrollView
         contentContainerStyle={styles.container}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
         showsVerticalScrollIndicator={false}
       >
-        <Text style={styles.pageTitle}>📋 Task History</Text>
-        <Text style={styles.pageSubtitle}>Complete log of all tasks and maintenance activities</Text>
+        <Text style={styles.title}>Operations History</Text>
+        <Text style={styles.subtitle}>
+          {storageSummary}
+          {lastFetchedAt ? ` · synced ${new Date(lastFetchedAt).toLocaleTimeString()}` : ""}
+        </Text>
 
-        {/* TASKS LIST */}
-        <View style={styles.tasksSection}>
-          {allTasks.length === 0 ? (
-            <View style={styles.emptyState}>
-              <Text style={styles.emptyText}>✅ All tasks completed!</Text>
-              <Text style={styles.emptySubtext}>No tasks in the system</Text>
-            </View>
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Current Snapshot</Text>
+          {tankRows.length === 0 ? (
+            <Text style={styles.emptyText}>No live tank rows yet.</Text>
           ) : (
-            <FlatList
-              scrollEnabled={false}
-              data={allTasks}
-              keyExtractor={(item, index) => item.task_id?.toString() || index.toString()}
-              renderItem={renderTaskItem}
-            />
+            tankRows.map((t) => (
+              <View key={t.tank_id} style={styles.snapshotRow}>
+                <Text style={styles.snapshotName}>
+                  {t.tank_id} ({t.type || "Storage"})
+                </Text>
+                <Text style={styles.snapshotValue}>
+                  {t.level_percentage.toFixed(1)}% · {t.level_state}
+                </Text>
+              </View>
+            ))
+          )}
+
+          <View style={styles.divider} />
+
+          {pumpRows.length === 0 ? (
+            <Text style={styles.emptyText}>No live equipment rows yet.</Text>
+          ) : (
+            pumpRows.map((p: any) => {
+              const pid = String(p.pump_id || "");
+              const maint = maintenanceRows.find((m: any) => String(m.pump_id) === pid);
+              return (
+                <View key={pid} style={styles.snapshotRow}>
+                  <Text style={styles.snapshotName}>{formatPumpTankLabel(snapshot, pid, maint?.tank_id)}</Text>
+                  <Text style={styles.snapshotValue}>{formatPumpRowSummary(p, maint)}</Text>
+                </View>
+              );
+            })
           )}
         </View>
 
-        <View style={{ height: 20 }} />
+        <View style={styles.sectionWrap}>
+          <Text style={styles.sectionTitle}>Current Run Tasks ({currentRunTasks.length})</Text>
+          {currentRunTasks.length === 0 ? (
+            <Text style={styles.sectionEmpty}>No tasks generated in this run.</Text>
+          ) : (
+            currentRunTasks.map(renderTaskCard)
+          )}
+        </View>
+
+        <View style={styles.sectionWrap}>
+          <Text style={styles.sectionTitle}>
+            Task History ({tasksLoading ? "..." : historicalTasks.length})
+          </Text>
+          {tasksLoading ? (
+            <Text style={styles.sectionEmpty}>Loading task history...</Text>
+          ) : historicalTasks.length === 0 ? (
+            <Text style={styles.sectionEmpty}>No additional persisted tasks.</Text>
+          ) : (
+            historicalTasks.map(renderTaskCard)
+          )}
+        </View>
       </ScrollView>
     </LinearGradient>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    paddingHorizontal: 15,
-    paddingTop: 20,
-    paddingBottom: 30,
-  },
-
-  center: {
+  loadingWrap: {
     flex: 1,
     justifyContent: "center",
     alignItems: "center",
   },
-
   loadingText: {
-    color: "white",
-    fontSize: 16,
     marginTop: 12,
+    fontSize: 15,
+    color: "#ffffff",
     fontWeight: "600",
   },
-
-  pageTitle: {
-    fontSize: 28,
-    fontWeight: "bold",
-    color: "white",
+  container: {
+    paddingHorizontal: 14,
+    paddingTop: 16,
+    paddingBottom: 24,
+  },
+  title: {
+    fontSize: 26,
+    fontWeight: "800",
+    color: "#ffffff",
+    textAlign: "center",
+  },
+  subtitle: {
+    marginTop: 6,
+    marginBottom: 14,
+    fontSize: 12,
+    color: "rgba(255,255,255,0.9)",
+    textAlign: "center",
+  },
+  card: {
+    backgroundColor: "rgba(255,255,255,0.96)",
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 14,
+  },
+  cardTitle: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: "#0f172a",
     marginBottom: 8,
-    textAlign: "center",
   },
-
-  pageSubtitle: {
+  snapshotRow: {
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: "#e2e8f0",
+  },
+  snapshotName: {
     fontSize: 13,
-    color: "rgba(255, 255, 255, 0.8)",
-    textAlign: "center",
-    marginBottom: 16,
+    color: "#0f172a",
+    fontWeight: "600",
   },
-
+  snapshotValue: {
+    marginTop: 3,
+    fontSize: 12,
+    color: "#475569",
+  },
+  divider: {
+    height: 1,
+    backgroundColor: "#cbd5e1",
+    marginVertical: 10,
+  },
+  emptyText: {
+    fontSize: 12,
+    color: "#64748b",
+  },
+  sectionWrap: {
+    marginBottom: 12,
+  },
   sectionTitle: {
     fontSize: 15,
-    fontWeight: "bold",
-    color: "white",
-    marginBottom: 12,
+    fontWeight: "700",
+    color: "#ffffff",
+    marginBottom: 8,
   },
-
-  stateCard: {
-    backgroundColor: "rgba(255, 255, 255, 0.95)",
-    borderRadius: 15,
-    padding: 16,
-    marginBottom: 16,
+  sectionEmpty: {
+    fontSize: 12,
+    color: "rgba(255,255,255,0.9)",
+    marginBottom: 10,
   },
-
-  stateRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: "#e0e0e0",
-  },
-
-  stateLabel: {
-    fontSize: 14,
-    color: "#666",
-    fontWeight: "600",
-  },
-
-  stateValue: {
-    fontSize: 16,
-    fontWeight: "bold",
-    color: "#0284c7",
-  },
-
-  statsCard: {
-    backgroundColor: "rgba(255, 255, 255, 0.95)",
-    borderRadius: 15,
-    padding: 16,
-    marginBottom: 16,
-  },
-
-  statsRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    marginBottom: 12,
-  },
-
-  statItem: {
-    backgroundColor: "#f0f9ff",
-    borderRadius: 10,
-    padding: 12,
-    alignItems: "center",
-    flex: 1,
-    marginHorizontal: 4,
-  },
-
-  statCount: {
-    fontSize: 22,
-    fontWeight: "bold",
-    color: "#0284c7",
-  },
-
-  statLabel: {
-    fontSize: 11,
-    color: "#666",
-    marginTop: 4,
-  },
-
-  forecastCard: {
-    backgroundColor: "rgba(255, 255, 255, 0.95)",
-    borderRadius: 15,
-    padding: 16,
-    marginBottom: 16,
-  },
-
-  forecastContent: {
-    marginBottom: 12,
-  },
-
-  forecastItem: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: "#e0e0e0",
-  },
-
-  forecastLabel: {
-    fontSize: 13,
-    color: "#666",
-    fontWeight: "600",
-  },
-
-  forecastValue: {
-    fontSize: 14,
-    fontWeight: "bold",
-    color: "#0284c7",
-  },
-
-  recommendationBox: {
-    backgroundColor: "#fffbeb",
-    borderLeftWidth: 4,
-    borderLeftColor: "#f59e0b",
-    padding: 12,
-    borderRadius: 8,
-  },
-
-  recommendationText: {
-    fontSize: 13,
-    color: "#333",
-    fontStyle: "italic",
-  },
-
-  tasksSection: {
-    marginBottom: 16,
-  },
-
-  emptyState: {
-    backgroundColor: "rgba(255, 255, 255, 0.95)",
-    borderRadius: 12,
-    padding: 30,
-    alignItems: "center",
-  },
-
-  emptyText: {
-    fontSize: 18,
-    fontWeight: "bold",
-    color: "#22c55e",
-  },
-
-  emptySubtext: {
-    fontSize: 13,
-    color: "#888",
-    marginTop: 6,
-  },
-
   taskCard: {
-    backgroundColor: "white",
+    backgroundColor: "#ffffff",
     borderRadius: 12,
-    padding: 14,
+    padding: 12,
+    borderLeftWidth: 4,
     marginBottom: 10,
-    borderLeftWidth: 5,
   },
-
-  taskHeader: {
+  taskTop: {
     flexDirection: "row",
     justifyContent: "space-between",
-    alignItems: "flex-start",
-    marginBottom: 8,
+    alignItems: "center",
+    gap: 8,
   },
-
   taskTitle: {
+    flex: 1,
     fontSize: 14,
-    fontWeight: "bold",
-    color: "#111",
+    fontWeight: "700",
+    color: "#0f172a",
   },
-
-  taskTime: {
-    fontSize: 11,
-    color: "#0284c7",
-    fontWeight: "600",
-    marginBottom: 4,
+  priorityPill: {
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
   },
-
+  priorityPillText: {
+    fontSize: 10,
+    color: "#ffffff",
+    fontWeight: "800",
+  },
   taskDesc: {
+    marginTop: 7,
     fontSize: 12,
-    color: "#888",
-    marginTop: 4,
+    color: "#475569",
+    lineHeight: 17,
   },
-
-  priorityBadge: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    justifyContent: "center",
-    alignItems: "center",
-    marginLeft: 8,
-  },
-
-  priorityText: {
-    fontSize: 13,
-    fontWeight: "bold",
-    color: "white",
-  },
-
-  taskFooter: {
+  taskMetaRow: {
     flexDirection: "row",
-    justifyContent: "space-between",
     flexWrap: "wrap",
-  },
-
-  taskFooterContainer: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    marginTop: 10,
-    paddingTop: 10,
+    gap: 10,
+    marginTop: 9,
+    paddingTop: 8,
     borderTopWidth: 1,
-    borderTopColor: "#e0e0e0",
+    borderTopColor: "#e2e8f0",
   },
-
-  footerItemBox: {
-    flex: 1,
-    alignItems: "center",
-    paddingHorizontal: 6,
-  },
-
-  footerLabel: {
+  taskMeta: {
     fontSize: 11,
-    color: "#999",
-    fontWeight: "600",
-    marginBottom: 4,
-  },
-
-  footerValue: {
-    fontSize: 12,
-    fontWeight: "700",
-    color: "#0284c7",
-  },
-
-  infoBox: {
-    backgroundColor: "rgba(255, 255, 255, 0.95)",
-    borderRadius: 12,
-    padding: 16,
-  },
-
-  infoTitle: {
-    fontSize: 14,
-    fontWeight: "bold",
-    color: "#111",
-    marginBottom: 10,
-  },
-
-  infoText: {
-    fontSize: 12,
-    color: "#555",
-    marginBottom: 8,
-    lineHeight: 18,
-  },
-
-  // Peak Hour Box Styles
-  peakHourBox: {
-    backgroundColor: "#f0fdf4",
-    borderLeftWidth: 4,
-    borderLeftColor: "#22c55e",
-    padding: 12,
-    borderRadius: 8,
-    marginTop: 10,
-  },
-
-  peakLabel: {
-    fontSize: 13,
-    fontWeight: "bold",
-    color: "#166534",
-    marginBottom: 6,
-  },
-
-  peakText: {
-    fontSize: 12,
-    color: "#333",
-    marginVertical: 3,
-  },
-
-  // ML Card Styles
-  mlCard: {
-    backgroundColor: "rgba(255, 255, 255, 0.95)",
-    borderRadius: 15,
-    padding: 16,
-    marginBottom: 16,
-    borderWidth: 2,
-    borderColor: "#a78bfa",
-  },
-
-  mlMetricItem: {
-    marginBottom: 14,
-    paddingBottom: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: "#e0e0e0",
-  },
-
-  // Assignment Section Styles
-  assignmentSection: {
-    backgroundColor: "#fef2f2",
-    borderLeftWidth: 4,
-    borderLeftColor: "#ef4444",
-    padding: 12,
-    borderRadius: 8,
-    marginTop: 10,
-    marginBottom: 10,
-  },
-
-  assignmentRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 8,
-  },
-
-  assignmentLabel: {
-    fontSize: 12,
-    fontWeight: "600",
-    color: "#666",
-    flex: 1,
-  },
-
-  assignmentValue: {
-    fontSize: 12,
-    fontWeight: "700",
-    color: "#111",
-    textAlign: "right",
+    color: "#64748b",
   },
 });

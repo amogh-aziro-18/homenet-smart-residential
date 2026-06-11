@@ -10,7 +10,7 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
 from agents.state import AgentState
-from agents.llm_config import get_llm
+from agents.llm_config import get_llm, llm_enabled
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
 
@@ -65,9 +65,17 @@ def forecast_agent_node(state: AgentState) -> dict:
             "ml_forecast_raw": ml_forecast,
         })
         
-        # Use LLM for intelligent reasoning based on REAL ML data
+        if not llm_enabled():
+            updates.update({
+                "action_required": demand_level in ("HIGH", "CRITICAL"),
+                "action_type": "capacity_alert" if demand_level in ("HIGH", "CRITICAL") else "none",
+                "priority": demand_level if demand_level in ("CRITICAL", "HIGH", "MEDIUM", "LOW") else "LOW",
+                "reasoning": recommendation,
+            })
+            return updates
+
         llm = get_llm()
-        
+
         prompt = f"""You are an AI demand forecasting agent analyzing water demand capacity.
 
 BUILDING: {building_id}
