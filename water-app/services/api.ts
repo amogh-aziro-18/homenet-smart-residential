@@ -5,7 +5,7 @@
 export const API_BASE_URL =
   (typeof process !== "undefined" &&
     process.env?.EXPO_PUBLIC_API_URL) ||
-  "http://192.168.0.101:8000";
+  "http://192.168.0.100:8000";
 
 export type ViewMode = "latest" | "worst";
 
@@ -83,6 +83,268 @@ export function getTechnicianForPump(data: any, pumpId: string): string | undefi
     return String(fallback.technician_name);
   }
   return undefined;
+}
+
+export type WorkforceTechnicianStatus = "Available" | "Assigned";
+
+export type WorkforceTechnicianRow = {
+  technician_id?: string;
+  technician_name: string;
+  status: WorkforceTechnicianStatus;
+  currentAssignmentTitle?: string;
+  assignedAsset?: string;
+  taskPriority?: string;
+};
+
+const TECHNICIAN_ROSTER: Array<{ technician_id: string; technician_name: string }> = [
+  { technician_id: "TECH_001", technician_name: "Brad Pitt" },
+  { technician_id: "TECH_002", technician_name: "Leonardo DiCaprio" },
+  { technician_id: "TECH_003", technician_name: "Chris Hemsworth" },
+  { technician_id: "TECH_004", technician_name: "Ryan Gosling" },
+  { technician_id: "TECH_005", technician_name: "Tom Hanks" },
+  { technician_id: "TECH_006", technician_name: "Denzel Washington" },
+  { technician_id: "TECH_007", technician_name: "George Clooney" },
+  { technician_id: "TECH_008", technician_name: "Matthew McConaughey" },
+  { technician_id: "TECH_009", technician_name: "Harrison Ford" },
+  { technician_id: "TECH_010", technician_name: "Robert Downey Jr." },
+  { technician_id: "TECH_011", technician_name: "Will Smith" },
+  { technician_id: "TECH_012", technician_name: "Christian Bale" },
+];
+
+function _priorityRank(priority: string | undefined | null): number {
+  const p = String(priority || "").toUpperCase();
+  if (p === "CRITICAL") return 0;
+  if (p === "HIGH") return 1;
+  if (p === "MEDIUM") return 2;
+  if (p === "LOW") return 3;
+  return 9;
+}
+
+function _taskCreatedAtMs(task: any): number {
+  const raw = task?.created_at;
+  if (!raw) return 0;
+  const t = new Date(raw).getTime();
+  return Number.isNaN(t) ? 0 : t;
+}
+
+function _pickHighestPriorityTask(tasks: any[]): any | null {
+  if (!tasks.length) return null;
+  const ordered = [...tasks].sort((a, b) => {
+    const pa = _priorityRank(a?.priority);
+    const pb = _priorityRank(b?.priority);
+    if (pa !== pb) return pa - pb;
+    return _taskCreatedAtMs(b) - _taskCreatedAtMs(a);
+  });
+  return ordered[0] || null;
+}
+
+export function getActiveTasksSnapshot(data: any): any[] {
+  const list = [...(data?.created_tasks || []), ...(data?.tasks || [])];
+  const seen = new Set<string>();
+  const out: any[] = [];
+  for (const t of list) {
+    const key = String(t?.task_id || t?.title || "");
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const status = String(t?.status || "OPEN").toUpperCase();
+    if (status !== "OPEN") continue;
+    out.push(t);
+  }
+  return out;
+}
+
+function _maintenancePriorityForAsset(data: any, assetId: string): string {
+  const maint = (data?.multi_maintenance || []).find(
+    (m: any) => String(m.pump_id || "") === String(assetId)
+  );
+  const risk = String(maint?.risk_level || "").toUpperCase();
+  if (risk === "CRITICAL" || risk === "HIGH" || risk === "MEDIUM" || risk === "LOW") {
+    return risk;
+  }
+  return "HIGH";
+}
+
+function _applyDispatchRow(
+  row: WorkforceTechnicianRow,
+  dispatch: any,
+  activeTasks: any[],
+  data: any
+): void {
+  const pumpId = String(dispatch?.pump_id || "");
+  const pumpTasks = activeTasks.filter((t) => String(t?.asset_id || "") === pumpId);
+  const topTask = _pickHighestPriorityTask(pumpTasks);
+
+  row.status = "Assigned";
+  if (topTask) {
+    row.currentAssignmentTitle = String(topTask.title || "");
+    row.assignedAsset = pumpId;
+    row.taskPriority = topTask.priority ? String(topTask.priority) : undefined;
+    return;
+  }
+
+  row.currentAssignmentTitle = String(dispatch?.task_type || "Inspect Equipment");
+  row.assignedAsset = pumpId || undefined;
+  row.taskPriority = pumpId ? _maintenancePriorityForAsset(data, pumpId) : "HIGH";
+}
+
+/**
+ * Build workforce visibility from supervisor snapshot:
+ * - Full roster from technicians.csv (frontend mirror)
+ * - Dispatch state from technician_assignments (pump ownership)
+ * - Task details from OPEN tasks when present
+ */
+export function buildWorkforceSnapshot(data: any): {
+  rows: WorkforceTechnicianRow[];
+  availableCount: number;
+  assignedCount: number;
+} {
+  const activeTasks = getActiveTasksSnapshot(data);
+  const assignments = Array.isArray(data?.technician_assignments)
+    ? data.technician_assignments
+    : [];
+  const siteResponderName = data?.technician_assignment?.technician_name
+    ? String(data.technician_assignment.technician_name)
+    : assignments[0]?.technician_name
+    ? String(assignments[0].technician_name)
+    : undefined;
+
+  const backendNames = assignments
+    .map((a: any) => (a?.technician_name ? String(a.technician_name) : ""))
+    .filter((v: string) => v.length > 0);
+
+  const technicianNames = Array.from(
+    new Set([
+      ...TECHNICIAN_ROSTER.map((t) => t.technician_name),
+      ...backendNames,
+      ...(siteResponderName ? [siteResponderName] : []),
+    ])
+  );
+
+  const idByName = new Map<string, string>();
+  for (const t of TECHNICIAN_ROSTER) idByName.set(t.technician_name, t.technician_id);
+  for (const a of assignments) {
+    if (a?.technician_name && a?.technician_id) {
+      idByName.set(String(a.technician_name), String(a.technician_id));
+    }
+  }
+  if (data?.technician_assignment?.technician_name && data?.technician_assignment?.technician_id) {
+    idByName.set(
+      String(data.technician_assignment.technician_name),
+      String(data.technician_assignment.technician_id)
+    );
+  }
+
+  const byName = new Map<string, WorkforceTechnicianRow>();
+  const dispatched = new Set<string>();
+
+  for (const name of technicianNames) {
+    byName.set(name, {
+      technician_id: idByName.get(name),
+      technician_name: name,
+      status: "Available",
+    });
+  }
+
+  const pumpIds = new Set<string>(
+    assignments.map((a: any) => (a?.pump_id ? String(a.pump_id) : "")).filter(Boolean)
+  );
+
+  // Pump dispatch from technician_assignments — each row is an active assignment.
+  for (const dispatch of assignments) {
+    const name = dispatch?.technician_name ? String(dispatch.technician_name) : "";
+    if (!name) continue;
+    let row = byName.get(name);
+    if (!row) {
+      row = {
+        technician_id: dispatch?.technician_id ? String(dispatch.technician_id) : undefined,
+        technician_name: name,
+        status: "Available",
+      };
+      byName.set(name, row);
+    }
+    _applyDispatchRow(row, dispatch, activeTasks, data);
+    dispatched.add(name);
+  }
+
+  // Tank / storage OPEN tasks go to site responder when not already on pump dispatch.
+  for (const t of activeTasks) {
+    const assetId = String(t?.asset_id || "");
+    if (!assetId || pumpIds.has(assetId)) continue;
+    if (!siteResponderName) continue;
+
+    const row = byName.get(siteResponderName);
+    if (!row) continue;
+    if (dispatched.has(siteResponderName)) continue;
+
+    row.status = "Assigned";
+    row.currentAssignmentTitle = String(t.title || "");
+    row.assignedAsset = assetId;
+    row.taskPriority = t.priority ? String(t.priority) : undefined;
+    dispatched.add(siteResponderName);
+    break;
+  }
+
+  const rows = [...byName.values()].sort((a, b) => {
+    const sa = a.status === "Assigned" ? 0 : 1;
+    const sb = b.status === "Assigned" ? 0 : 1;
+    if (sa !== sb) return sa - sb;
+    return String(a.technician_name).localeCompare(String(b.technician_name));
+  });
+
+  const assignedCount = rows.filter((r) => r.status === "Assigned").length;
+  const availableCount = rows.filter((r) => r.status === "Available").length;
+
+  return { rows, availableCount, assignedCount };
+}
+
+export function findAssignedTechnicianForTask(data: any, task: any): string | undefined {
+  if (!task) return undefined;
+  const taskId = task?.task_id ? String(task.task_id) : "";
+  const assetId = task?.asset_id ? String(task.asset_id) : "";
+
+  const assignments = Array.isArray(data?.technician_assignments)
+    ? data.technician_assignments
+    : [];
+
+  const pumpMatch = assignments.find(
+    (a: any) => String(a?.pump_id || "") === String(assetId || "") && a?.technician_name
+  );
+  if (pumpMatch?.technician_name) return String(pumpMatch.technician_name);
+
+  const activeTasks = getActiveTasksSnapshot(data);
+  const activeTask =
+    (taskId && activeTasks.find((t) => String(t?.task_id) === taskId)) ||
+    (assetId && activeTasks.find((t) => String(t?.asset_id) === assetId)) ||
+    null;
+
+  if (!activeTask) return undefined;
+
+  const siteResponderName = data?.technician_assignment?.technician_name
+    ? String(data.technician_assignment.technician_name)
+    : assignments[0]?.technician_name
+    ? String(assignments[0].technician_name)
+    : undefined;
+
+  const pumpIds = new Set(
+    assignments.map((a: any) => (a?.pump_id ? String(a.pump_id) : "")).filter(Boolean)
+  );
+  if (!pumpIds.has(String(assetId || "")) && siteResponderName) {
+    return siteResponderName;
+  }
+
+  return undefined;
+}
+
+/** Technician dispatched to an asset via technician_assignments (pump/compressor). */
+export function getTechnicianForAsset(data: any, assetId?: string): string | undefined {
+  if (!assetId) return undefined;
+  const assignments = Array.isArray(data?.technician_assignments)
+    ? data.technician_assignments
+    : [];
+  const match = assignments.find(
+    (a: any) => String(a?.pump_id || "") === String(assetId) && a?.technician_name
+  );
+  return match?.technician_name ? String(match.technician_name) : undefined;
 }
 
 export type TankInsight = {
@@ -1253,18 +1515,6 @@ function _technicianAssignmentLines(data: any): string[] {
         : name
     );
   }
-  const site = data?.technician_assignment;
-  if (site?.technician_name) {
-    const asset = String(site.asset_id || "").trim();
-    const key = `${site.technician_name}|${asset}`;
-    if (!seen.has(key)) {
-      lines.push(
-        asset
-          ? `${site.technician_name} → ${formatEquipmentAssetName(asset)}`
-          : String(site.technician_name)
-      );
-    }
-  }
   return lines;
 }
 
@@ -1276,11 +1526,8 @@ export function buildWorkflowDemoContext(
   const storageLines = _storageAlertLines(data);
   const equipmentLines = _equipmentAlertLines(data);
   const technicianLines = _technicianAssignmentLines(data);
-  let primaryTechnician = data?.technician_assignment?.technician_name;
-  if (task?.asset_id) {
-    primaryTechnician =
-      getTechnicianForPump(data, String(task.asset_id)) || primaryTechnician;
-  }
+  const assigned = task ? findAssignedTechnicianForTask(data, task) : undefined;
+  const primaryTechnician = assigned;
   return {
     storageLines,
     equipmentLines,
@@ -1314,12 +1561,19 @@ export function buildLeadershipAlertPopup(data: any): LeadershipAlertPopup | nul
           return r === "HIGH" || r === "CRITICAL";
         })?.pump_id || "—"
   );
-  const taskTitle = _taskForAsset(data, assetId !== "—" ? assetId : undefined);
-  const technician = _technicianForAsset(
-    data,
-    assetId !== "—" ? assetId : undefined,
-    priority?.kind === "equipment"
-  );
+  const activeTasks = getActiveTasksSnapshot(data);
+  const activeTaskForAsset =
+    assetId !== "—"
+      ? activeTasks.find((t) => String(t?.asset_id) === String(assetId))
+      : null;
+  const taskTitle = activeTaskForAsset?.title
+    ? String(activeTaskForAsset.title)
+    : undefined;
+  const technician =
+    getTechnicianForAsset(data, assetId !== "—" ? assetId : undefined) ||
+    (activeTaskForAsset
+      ? findAssignedTechnicianForTask(data, activeTaskForAsset)
+      : undefined);
 
   const title =
     equipmentLines.length && !storageLines.length

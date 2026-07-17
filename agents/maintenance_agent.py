@@ -20,6 +20,7 @@ _PUMP_ID_TO_MODEL = {
 }
 from agents.state import AgentState
 from agents.llm_config import get_llm, llm_enabled
+from agents.observability import get_invoke_config
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
 
@@ -128,10 +129,13 @@ SLA_HOURS: ...
 REASONING: ...
 """
 
-        resp = llm.invoke([
-            SystemMessage(content="You are an expert maintenance engineer AI assistant."),
-            HumanMessage(content=prompt),
-        ])
+        resp = llm.invoke(
+            [
+                SystemMessage(content="You are an expert maintenance engineer AI assistant."),
+                HumanMessage(content=prompt),
+            ],
+            config=get_invoke_config(run_name="maintenance-llm-decision"),
+        )
 
         llm_decision = {}
         for line in resp.content.strip().split("\n"):

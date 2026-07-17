@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from "react";
+import React, { useEffect, useState, useRef, useMemo } from "react";
 import {
   View,
   Text,
@@ -30,6 +30,7 @@ import {
   getWorstEquipmentSummary,
   buildLeadershipAlertPopup,
   buildWorkflowDemoContext,
+  buildWorkforceSnapshot,
   collectPredictiveAlertKeys,
   diffNewAlertKeys,
   pickTaskForPriorityAlert,
@@ -465,6 +466,13 @@ export default function Dashboard() {
     ? generateOperationalSummary(supervisorData)
     : "";
 
+  const workforce = useMemo(() => {
+    if (!supervisorData) {
+      return { rows: [], availableCount: 0, assignedCount: 0 };
+    }
+    return buildWorkforceSnapshot(supervisorData);
+  }, [supervisorData]);
+
   const hubFooterLink = (
     label: string,
     route: "/(tabs)/notifications" | "/(tabs)/tasks" | "/(tabs)/details" | "/(tabs)/history"
@@ -849,6 +857,47 @@ export default function Dashboard() {
           {opsSummaryLine ? (
             <Text style={styles.hubBodyText}>{opsSummaryLine}</Text>
           ) : null}
+
+          {workforce.rows.length ? (
+            <View style={styles.workforceCard}>
+              <Text style={styles.workforceTitle}>Operations Workforce</Text>
+              <Text style={styles.workforceSummaryLine}>
+                Available: {workforce.availableCount} · Assigned:{" "}
+                {workforce.assignedCount}
+              </Text>
+
+              {workforce.rows.map((t) => (
+                <View
+                  key={String(t.technician_name)}
+                  style={styles.workforceRow}
+                >
+                  <Text style={styles.workforceName}>{t.technician_name}</Text>
+                  <Text
+                    style={[
+                      styles.workforceStatus,
+                      t.status === "Assigned"
+                        ? styles.workforceStatusAssigned
+                        : styles.workforceStatusAvailable,
+                    ]}
+                  >
+                    {t.status}
+                  </Text>
+
+                  <Text style={styles.workforceDetail}>
+                    Current Assignment:{" "}
+                    {t.currentAssignmentTitle ? t.currentAssignmentTitle : "—"}
+                  </Text>
+                  <Text style={styles.workforceDetail}>
+                    Assigned Asset: {t.assignedAsset ? t.assignedAsset : "—"}
+                  </Text>
+                  <Text style={styles.workforceDetail}>
+                    Task Priority: {t.taskPriority ? t.taskPriority : "—"}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
           {topTask ? (
             <View style={styles.taskBox}>
               <Text style={styles.taskBoxTitle}>{topTask.title}</Text>
@@ -1307,6 +1356,56 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: "#555",
     marginTop: 4,
+  },
+
+  workforceCard: {
+    marginBottom: 10,
+    backgroundColor: "#f8fafc",
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: "#e2e8f0",
+  },
+  workforceTitle: {
+    fontSize: 14,
+    fontWeight: "900",
+    color: "#0f172a",
+    marginBottom: 4,
+  },
+  workforceSummaryLine: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#334155",
+    marginBottom: 8,
+    lineHeight: 16,
+  },
+  workforceRow: {
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    borderTopColor: "#e2e8f0",
+  },
+  workforceName: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: "#0f172a",
+    marginBottom: 2,
+  },
+  workforceStatus: {
+    fontSize: 12,
+    fontWeight: "900",
+    marginBottom: 4,
+  },
+  workforceStatusAssigned: {
+    color: "#fbbf24",
+  },
+  workforceStatusAvailable: {
+    color: "#22c55e",
+  },
+  workforceDetail: {
+    fontSize: 11,
+    color: "#334155",
+    lineHeight: 16,
+    marginBottom: 2,
   },
 
   gridEmpty: {

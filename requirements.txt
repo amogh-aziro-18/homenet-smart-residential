@@ -15,13 +15,13 @@ python-dotenv==1.0.0
 sqlalchemy==2.0.36
 
 langchain==0.1.0
-langchain-core==0.1.53
-langchain-openai==0.0.8
+langchain-core==0.1.20
+langchain-openai==0.0.5
 langgraph==0.0.20
-langsmith==0.1.147
+langfuse>=2.0,<4
 openai==1.109.1
 
-pyyaml==6.0.1
+pyyaml>=6.0.1
 python-dateutil==2.9.0.post0
 requests==2.32.5
 

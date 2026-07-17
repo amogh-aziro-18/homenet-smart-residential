@@ -40,13 +40,52 @@ htmlcov/
 .env.local
 **/.env.local
 .env.*.local
+.env.*
+**/.env.*
+!.env.example
+!**/.env.example
+
+# API keys, tokens, credential dumps
+credentials.json
+**/credentials.json
+secrets.json
+**/secrets.json
+*.secret
+**/api-keys.txt
+**/api_keys.txt
+**/.secrets/
+
+# Crypto / SSH / TLS key material (public + private)
 *.pem
 *.key
+*.pub
 *.crt
+*.cer
 *.p12
+*.pfx
 *.p8
 *.jks
 *.mobileprovision
+*.ppk
+*.asc
+*.gpg
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*
+
+# Langfuse — local secrets, overrides, and key exports (compose.yml stays tracked)
+deploy/langfuse/.env
+deploy/langfuse/.env.*
+deploy/langfuse/compose.override.yml
+deploy/langfuse/compose.override.yaml
+deploy/langfuse/secrets/
+.langfuse/
+langfuse-keys.txt
+**/langfuse.keys
+**/*langfuse*.keys
 
 # --- SQLite / local DB runtime ---
 *.db
@@ -85,6 +124,9 @@ data/realtime/
 
 # Local API / smoke-test JSON dumps (repo root)
 out_*.json
+
+# Client/demo PDFs (keep out of repo unless explicitly approved)
+docs/*.pdf
 
 # --- Logs & temp ---
 *.log

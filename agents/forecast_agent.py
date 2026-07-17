@@ -11,6 +11,7 @@ sys.path.insert(0, parent_dir)
 
 from agents.state import AgentState
 from agents.llm_config import get_llm, llm_enabled
+from agents.observability import get_invoke_config
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
 
@@ -110,10 +111,15 @@ SLA_HOURS: [hours]
 REASONING: [your reasoning]
 """
         
-        response = llm.invoke([
-            SystemMessage(content="You are an expert facility management AI assistant specializing in demand forecasting and capacity planning."),
-            HumanMessage(content=prompt)
-        ])
+        response = llm.invoke(
+            [
+                SystemMessage(
+                    content="You are an expert facility management AI assistant specializing in demand forecasting and capacity planning."
+                ),
+                HumanMessage(content=prompt),
+            ],
+            config=get_invoke_config(run_name="forecast-llm-decision"),
+        )
         
         # Parse LLM response
         lines = response.content.strip().split('\n')

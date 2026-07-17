@@ -23,6 +23,7 @@ import {
   getPrimaryTank,
   tankTypeLabel,
   toExecutiveText,
+  buildWorkforceSnapshot,
 } from "../../services/api";
 import { useSupervisorData } from "../context/SupervisorDataContext";
 import AnimatedTankCell from "../../components/AnimatedTankCell";
@@ -72,6 +73,11 @@ export default function Details() {
     () => (waterData ? buildExecutiveSiteSummary(waterData) : null),
     [waterData]
   );
+
+  const workforce = useMemo(() => {
+    if (!waterData) return { rows: [], availableCount: 0, assignedCount: 0 };
+    return buildWorkforceSnapshot(waterData);
+  }, [waterData]);
 
   if (loading && !waterData) {
     return (
@@ -288,6 +294,35 @@ export default function Details() {
           </View>
         ) : null}
 
+        {workforce.rows.length ? (
+          <View style={styles.sectionCard}>
+            <Text style={styles.sectionTitle}>Operations Workforce</Text>
+            <Text style={styles.sectionSubtitle}>
+              Available: {workforce.availableCount} · Assigned:{" "}
+              {workforce.assignedCount}
+            </Text>
+
+            {workforce.rows.map((t) => (
+              <View key={String(t.technician_name)} style={styles.workforceRow}>
+                <Text style={styles.workforceName}>
+                  {t.technician_name} · {t.status}
+                </Text>
+
+                <Text style={styles.workforceDetail}>
+                  Current Assignment:{" "}
+                  {t.currentAssignmentTitle ? t.currentAssignmentTitle : "—"}
+                </Text>
+                <Text style={styles.workforceDetail}>
+                  Assigned Asset: {t.assignedAsset ? t.assignedAsset : "—"}
+                </Text>
+                <Text style={styles.workforceDetail}>
+                  Task Priority: {t.taskPriority ? t.taskPriority : "—"}
+                </Text>
+              </View>
+            ))}
+          </View>
+        ) : null}
+
         <View style={{ height: 30 }} />
       </ScrollView>
     </LinearGradient>
@@ -486,6 +521,25 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   signalLine: {
+    fontSize: 13,
+    color: "#334155",
+    lineHeight: 19,
+    marginBottom: 2,
+  },
+
+  workforceRow: {
+    marginTop: 6,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: "rgba(100,116,139,0.25)",
+  },
+  workforceName: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: "#0f172a",
+    marginBottom: 4,
+  },
+  workforceDetail: {
     fontSize: 13,
     color: "#334155",
     lineHeight: 19,

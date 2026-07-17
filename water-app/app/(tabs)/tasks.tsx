@@ -15,7 +15,7 @@ import {
   FIXED_TANK_IDS,
   formatEquipmentAssetName,
   formatPumpTankLabel,
-  getTechnicianForPump,
+  findAssignedTechnicianForTask,
   tankTypeLabel,
 } from "../../services/api";
 import TaskWorkflowVisualization from "../../components/TaskWorkflowVisualization";
@@ -177,9 +177,7 @@ export default function TasksScreen() {
                 ? "#f59e0b"
                 : "#0369a1";
             const assetId = item.asset_id ? String(item.asset_id) : "";
-            const tech =
-              (assetId && data ? getTechnicianForPump(data, assetId) : null) ||
-              data?.technician_assignment?.technician_name;
+            const tech = data ? findAssignedTechnicianForTask(data, item) : null;
             const liveCtx = data ? taskLiveContext(data, item) : null;
 
             return (

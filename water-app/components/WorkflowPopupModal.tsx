@@ -60,6 +60,12 @@ export default function WorkflowPopupModal({
             </Text>
           ) : null}
 
+          {context?.primaryTechnician ? (
+            <Text style={styles.contextLine}>
+              Assigned technician: {context.primaryTechnician}
+            </Text>
+          ) : null}
+
           {WORKFLOW_STAGES.map((stage, idx) => {
             const active = idx === stageIdx;
             const done = idx < stageIdx;

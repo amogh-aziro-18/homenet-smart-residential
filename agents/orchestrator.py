@@ -12,6 +12,7 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
 from agents.langgraph_workflow import run_langgraph_workflow
+from agents.observability import trace_water_run, agent_span
 from typing import List, Dict
 from agents.forecast_agent import run_forecast_agent
 from services.technician_service import get_available_pump_technicians
@@ -342,7 +343,11 @@ SITES = {
 def _get_langgraph_analysis(pump_id: str, tank_pct: float) -> Dict[str, Any]:
     """Safely run LangGraph and return normalized analysis payload."""
     try:
-        result = run_langgraph_workflow(pump_id=pump_id, tank_pct=tank_pct)
+        with agent_span(
+            "maintenance-agent",
+            input_data={"pump_id": pump_id, "tank_pct": tank_pct},
+        ):
+            result = run_langgraph_workflow(pump_id=pump_id, tank_pct=tank_pct)
 
         risk_score = result.get("risk_score", 0.0)
         risk_level = result.get("risk_level", "UNKNOWN")
@@ -703,7 +708,11 @@ def _run_forecast_via_agent(building_id: str, tank_pct: float) -> Dict[str, Any]
     to /water/run response schema expected by frontend.
     """
     try:
-        agent_out = run_forecast_agent(building_id=building_id)
+        with agent_span(
+            "forecast-agent",
+            input_data={"building_id": building_id, "tank_pct": tank_pct},
+        ):
+            agent_out = run_forecast_agent(building_id=building_id)
         raw = agent_out.get("ml_forecast_raw") or {}
         forecast_total = float(raw.get("forecast_total", agent_out.get("forecast_total", 0.0)) or 0.0)
         demand_level = str(raw.get("demand_level", agent_out.get("demand_level", "LOW")) or "LOW").upper()
@@ -1571,6 +1580,43 @@ def run_water_orchestration(
     Central orchestration for /water/run.
     Route should only call this function with prepared inputs.
     """
+    view_modes = system_state.get("view_modes", {}) if isinstance(system_state, dict) else {}
+    tank_mode = str(view_modes.get("tank") or mode)
+    pump_mode = str(view_modes.get("pump") or mode)
+    tank_status = system_state.get("tank_status") or {}
+    pump_status = system_state.get("pump_status") or {}
+
+    with trace_water_run(
+        session_id=f"{building_id}:{mode}",
+        metadata={
+            "building_id": building_id,
+            "mode": mode,
+            "tank_mode": tank_mode,
+            "pump_mode": pump_mode,
+            "tank_id": tank_status.get("tank_id"),
+            "tank_pct": tank_status.get("level_percentage"),
+            "pump_id": pump_status.get("pump_id"),
+        },
+    ):
+        return _run_water_orchestration_body(
+            building_id=building_id,
+            mode=mode,
+            at_time=at_time,
+            system_state=system_state,
+            task_service=task_service,
+            notification_service=notification_service,
+        )
+
+
+def _run_water_orchestration_body(
+    *,
+    building_id: str,
+    mode: str,
+    at_time: str | None,
+    system_state: Dict[str, Any],
+    task_service: Any,
+    notification_service: Any,
+) -> Dict[str, Any]:
     # 1) Supervisor returns ONLY data + intents (no side-effects).
     supervisor_out = supervisor_run(
         system_state=system_state,

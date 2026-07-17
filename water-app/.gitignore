@@ -12,6 +12,8 @@ expo-env.d.ts
 .env
 .env.local
 .env.*.local
+.env.*
+!.env.example
 
 npm-debug.*
 yarn-debug.*
